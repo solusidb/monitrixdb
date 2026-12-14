@@ -1,0 +1,22 @@
+---
+# Elasticsearch single / multi-node (self-managed)
+elasticsearch_version: "8.15.0"
+elasticsearch_major: "8"
+elasticsearch_cluster_name: "dbone-es"
+elasticsearch_node_name: "{{ inventory_hostname }}"
+elasticsearch_http_port: 9200
+elasticsearch_transport_port: 9300
+elasticsearch_heap_size: "512m"
+elasticsearch_data_dir: "/var/lib/elasticsearch"
+elasticsearch_log_dir: "/var/log/elasticsearch"
+elasticsearch_seed_hosts: []          # ["10.88.0.11", "10.88.0.12"]
+elasticsearch_initial_master_nodes: [] # same as seed for first bootstrap
+elasticsearch_network_host: "0.0.0.0"
+# Security off for lab/demo self-managed; enable for production via vars
+elasticsearch_security_enabled: false
+prometheus_exporter_install_node: true
+elasticsearch_exporter_install: true
+elasticsearch_exporter_version: "1.8.0"
+elasticsearch_exporter_binary_path: /usr/local/bin/elasticsearch_exporter
+elasticsearch_exporter_port: 9114
+elasticsearch_exporter_listen_address: "0.0.0.0"

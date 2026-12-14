@@ -1,0 +1,126 @@
+---
+# Install Percona mongodb_exporter for Prometheus (scrapes mongod on localhost)
+# Download/install failures are non-fatal so Add Replica / provision still succeed.
+
+# Ansible 2.12+ resolves every key in one set_fact before assignment; tarball must exist
+# before download_url references it — use separate tasks.
+- name: Set mongodb_exporter target architecture
+  set_fact:
+    mongodb_exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+  when: mongodb_exporter_install | default(true) | bool
+
+- name: Set mongodb_exporter tarball name and MongoDB URI for exporter
+  set_fact:
+    mongodb_exporter_tarball: "mongodb_exporter-{{ mongodb_exporter_version }}.linux-{{ mongodb_exporter_arch }}.tar.gz"
+    mongodb_exporter_uri_effective: "mongodb://127.0.0.1:{{ mongodb_port_effective | default(mongodb_port | default(27017)) | int }}"
+  when: mongodb_exporter_install | default(true) | bool
+
+- name: Set mongodb_exporter GitHub download URL
+  set_fact:
+    mongodb_exporter_download_url: "https://github.com/percona/mongodb_exporter/releases/download/v{{ mongodb_exporter_version }}/{{ mongodb_exporter_tarball }}"
+  when: mongodb_exporter_install | default(true) | bool
+
+- name: Install mongodb_exporter (best-effort)
+  when: mongodb_exporter_install | default(true) | bool
+  block:
+    - name: Ensure prometheus user exists (for mongodb_exporter)
+      become: yes
+      user:
+        name: prometheus
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+
+    - name: Download mongodb_exporter tarball
+      become: yes
+      get_url:
+        url: "{{ mongodb_exporter_download_url }}"
+        dest: "/tmp/{{ mongodb_exporter_tarball }}"
+        mode: "0644"
+        timeout: 60
+
+    - name: Unarchive mongodb_exporter
+      become: yes
+      unarchive:
+        src: "/tmp/{{ mongodb_exporter_tarball }}"
+        dest: /tmp
+        remote_src: yes
+        creates: "/tmp/mongodb_exporter-{{ mongodb_exporter_version }}.linux-{{ mongodb_exporter_arch }}/mongodb_exporter"
+
+    - name: Install mongodb_exporter binary
+      become: yes
+      copy:
+        src: "/tmp/mongodb_exporter-{{ mongodb_exporter_version }}.linux-{{ mongodb_exporter_arch }}/mongodb_exporter"
+        dest: "{{ mongodb_exporter_binary_path }}"
+        owner: prometheus
+        group: prometheus
+        mode: "0755"
+        remote_src: yes
+
+    - name: Remove mongodb_exporter tarball and extract dir
+      become: yes
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/{{ mongodb_exporter_tarball }}"
+        - "/tmp/mongodb_exporter-{{ mongodb_exporter_version }}.linux-{{ mongodb_exporter_arch }}"
+
+    - name: Create systemd unit for mongodb_exporter
+      become: yes
+      copy:
+        dest: /etc/systemd/system/mongodb_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Prometheus MongoDB Exporter
+          Wants=network-online.target
+          After=network-online.target mongod.service
+
+          [Service]
+          User=prometheus
+          Group=prometheus
+          Type=simple
+          ExecStart={{ mongodb_exporter_binary_path }} --mongodb.uri {{ mongodb_exporter_uri_effective }} --web.listen-address {{ mongodb_exporter_listen_address }}:{{ mongodb_exporter_port }}
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start mongodb_exporter
+      become: yes
+      systemd:
+        name: mongodb_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Verify mongodb_exporter binary exists
+      become: yes
+      stat:
+        path: "{{ mongodb_exporter_binary_path }}"
+      register: _mongodb_exporter_binary_stat
+
+    - name: Verify mongodb_exporter service is active
+      become: yes
+      command: systemctl is-active mongodb_exporter
+      register: _mongodb_exporter_service_active
+      changed_when: false
+      failed_when: false
+
+    - name: Warn when mongodb_exporter is not installed/running
+      debug:
+        msg: >-
+          mongodb_exporter is not ready on {{ inventory_hostname }}
+          (binary_exists={{ _mongodb_exporter_binary_stat.stat.exists | default(false) }},
+          service_status={{ _mongodb_exporter_service_active.stdout | default('unknown') }}).
+          MongoDB itself is unaffected.
+      when: >-
+        not (_mongodb_exporter_binary_stat.stat.exists | default(false))
+        or (_mongodb_exporter_service_active.stdout | default('') != "active")
+  rescue:
+    - name: Warn when mongodb_exporter download/install fails
+      debug:
+        msg: "mongodb_exporter install skipped (download/install failed). MongoDB itself is unaffected."

@@ -1,0 +1,327 @@
+groups:
+- name: dbaas_postgresql
+  interval: 30s
+  rules:
+  # P1 - Critical
+  - alert: PostgresPrimaryDown
+    expr: pg_up{role="primary"} == 0
+    for: 1m
+    labels:
+      severity: critical
+      component: postgresql
+    annotations:
+      summary: "PostgreSQL primary node is down"
+      description: "Primary node {{ $labels.instance }} has reported pg_up = 0 for more than 1 minute."
+
+  - alert: PostgresReplicationLagTooHigh
+    expr: pg_replication_lag_seconds > 60
+    for: 5m
+    labels:
+      severity: critical
+      component: postgresql
+    annotations:
+      summary: "PostgreSQL replication lag is too high"
+      description: "Replication lag on {{ $labels.instance }} is {{ $value }} seconds"
+
+  - alert: PostgresWalArchivingStopped
+    expr: increase(pg_stat_archiver_failed_count[15m]) > 0
+    for: 5m
+    labels:
+      severity: critical
+      component: postgresql
+    annotations:
+      summary: "PostgreSQL WAL archiving has failures"
+      description: "WAL archiving failed on {{ $labels.instance }} within the last 15 minutes"
+
+  - alert: PostgresNoReplicas
+    expr: count(pg_stat_replication) == 0
+    for: 5m
+    labels:
+      severity: critical
+      component: postgresql
+    annotations:
+      summary: "No PostgreSQL replicas connected"
+      description: "Primary node has no replicas connected for more than 5 minutes"
+
+  - alert: PostgresReplicaDown
+    expr: pg_up{role="replica"} == 0
+    for: 1m
+    labels:
+      severity: warning
+      component: postgresql
+    annotations:
+      summary: "PostgreSQL replica node is down"
+      description: "Replica {{ $labels.instance }} has been unreachable for more than 1 minute (pg_up = 0)"
+
+  - alert: PostgresExporterDown
+    expr: up{job=~"postgres_exporter|prometheus-postgres-exporter"} == 0
+    for: 2m
+    labels:
+      severity: warning
+      component: monitoring
+    annotations:
+      summary: "postgres_exporter is not reachable"
+      description: "Prometheus cannot scrape postgres_exporter on {{ $labels.instance }} for more than 2 minutes."
+
+  # P2 - Warning (aligned with app alert_rule_seed)
+  - alert: PostgresReplicationLagWarning
+    expr: pg_replication_lag_seconds > 10 and pg_replication_lag_seconds <= 60
+    for: 5m
+    labels:
+      severity: warning
+      component: postgresql
+    annotations:
+      summary: "PostgreSQL replication lag is elevated"
+      description: "Replication lag on {{ $labels.instance }} is {{ $value }} seconds"
+
+  - alert: PostgresTooManyConnections
+    expr: pg_stat_database_numbackends > 80
+    for: 5m
+    labels:
+      severity: warning
+      component: postgresql
+    annotations:
+      summary: "Too many PostgreSQL connections"
+      description: "Database {{ $labels.datname }} has {{ $value }} active connections"
+
+  - alert: PostgresHighDiskUsage
+    expr: (node_filesystem_size_bytes{fstype!~"tmpfs|overlay"} - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}) / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"} > 0.90
+    for: 5m
+    labels:
+      severity: warning
+      component: system
+    annotations:
+      summary: "High disk usage on PostgreSQL node"
+      description: "Disk usage on {{ $labels.instance }} is {{ $value | humanizePercentage }}"
+
+  - alert: PostgresBackupFailed
+    expr: increase(dbaas_backup_failure_total[24h]) > 0
+    for: 1m
+    labels:
+      severity: warning
+      component: backup
+    annotations:
+      summary: "PostgreSQL backup failed"
+      description: "Backups have failed within the last 24 hours for cluster {{ $labels.cluster_id }}."
+
+  - alert: PostgresBackupStale
+    expr: time() - dbaas_backup_last_success_timestamp_seconds > 86400
+    for: 15m
+    labels:
+      severity: warning
+      component: backup
+    annotations:
+      summary: "No successful backups in the last 24 hours"
+      description: "Cluster {{ $labels.cluster_id }} has not produced a successful backup in over 24 hours."
+
+  - alert: PostgresNodeMaintenanceActive
+    expr: dbaas_node_maintenance_active == 1
+    for: 15s
+    labels:
+      severity: info
+      component: maintenance
+    annotations:
+      summary: "Node under maintenance"
+      description: "Automation placed node {{ $labels.node_hostname }} ({{ $labels.node_ip }}) in maintenance mode for action {{ $labels.action }}."
+
+  # P3 - Info
+  - alert: PostgresCacheHitRatioLow
+    expr: (sum by (instance, cluster_id) (rate(pg_stat_database_blks_hit[5m])) / (sum by (instance, cluster_id) (rate(pg_stat_database_blks_hit[5m])) + sum by (instance, cluster_id) (rate(pg_stat_database_blks_read[5m])) + 1e-9)) < 0.95
+    for: 15m
+    labels:
+      severity: info
+      component: postgresql
+    annotations:
+      summary: "Low PostgreSQL cache hit ratio"
+      description: "Cache hit ratio is {{ $value | humanizePercentage }} on {{ $labels.instance }}"
+
+  - alert: PostgresSlowQueries
+    expr: pg_stat_activity_count{state="active"} > 10
+    for: 10m
+    labels:
+      severity: info
+      component: postgresql
+    annotations:
+      summary: "High number of active queries"
+      description: "{{ $value }} active queries on {{ $labels.instance }}"
+
+  - alert: PostgresHighCPU
+    expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
+    for: 15m
+    labels:
+      severity: info
+      component: system
+    annotations:
+      summary: "High CPU usage on PostgreSQL node"
+      description: "CPU usage is {{ $value | humanizePercentage }} on {{ $labels.instance }}"
+
+- name: dbaas_mysql
+  interval: 30s
+  rules:
+  # Fires when mysqld is stopped/unreachable but mysqld_exporter still scrapes (mysql_up=0).
+  # NodeDown alone does NOT cover this — node_exporter stays up when only MySQL is stopped.
+  - alert: MysqlDown
+    expr: mysql_up == 0
+    for: 1m
+    labels:
+      severity: critical
+      component: mysql
+    annotations:
+      summary: "MySQL/MariaDB instance is down"
+      description: "mysql_up=0 on {{ $labels.instance }} for more than 1 minute (mysqld stopped or not accepting connections)."
+
+  - alert: MysqldExporterDown
+    expr: up{job=~"mysqld_exporter|mysql_exporter|prometheus-mysqld-exporter"} == 0
+    for: 2m
+    labels:
+      severity: warning
+      component: monitoring
+    annotations:
+      summary: "mysqld_exporter is not reachable"
+      description: "Prometheus cannot scrape mysqld_exporter on {{ $labels.instance }} for more than 2 minutes."
+
+  - alert: GaleraNodeNotReady
+    expr: mysql_global_status_wsrep_ready == 0
+    for: 1m
+    labels:
+      severity: critical
+      component: galera
+    annotations:
+      summary: "Galera node is not ready (wsrep_ready=OFF)"
+      description: "Node {{ $labels.instance }} reports wsrep_ready=0 for more than 1 minute."
+
+  - alert: GaleraNodeNotSynced
+    expr: mysql_up == 1 and mysql_global_status_wsrep_local_state != 4
+    for: 2m
+    labels:
+      severity: warning
+      component: galera
+    annotations:
+      summary: "Galera node is not Synced"
+      description: "Node {{ $labels.instance }} wsrep_local_state={{ $value }} (4=Synced) for more than 2 minutes."
+
+  - alert: GaleraClusterSizeLow
+    expr: min(mysql_global_status_wsrep_cluster_size) < 3
+    for: 2m
+    labels:
+      severity: warning
+      component: galera
+    annotations:
+      summary: "Galera cluster size is below 3"
+      description: "wsrep_cluster_size is {{ $value }} — a stopped/failed node may have left the cluster."
+
+  - alert: MySQLNodeMaintenanceActive
+    expr: dbaas_node_maintenance_active == 1
+    for: 15s
+    labels:
+      severity: info
+      component: maintenance
+    annotations:
+      summary: "Node under maintenance"
+      description: "Automation placed node {{ $labels.node_hostname }} ({{ $labels.node_ip }}) in maintenance for action {{ $labels.action }}."
+
+- name: dbaas_infra
+  interval: 30s
+  rules:
+  - alert: EtcdDown
+    expr: up{job="etcd"} == 0
+    for: 2m
+    labels:
+      severity: critical
+      component: etcd
+    annotations:
+      summary: "etcd target down"
+      description: "Cannot scrape etcd on {{ $labels.instance }} for more than 2 minutes."
+
+  - alert: EtcdNoLeader
+    expr: etcd_server_has_leader == 0
+    for: 1m
+    labels:
+      severity: critical
+      component: etcd
+    annotations:
+      summary: "etcd has no leader"
+      description: "etcd member {{ $labels.instance }} reports no leader."
+
+  - alert: ProxySQLDown
+    expr: up{job="proxysql"} == 0
+    for: 2m
+    labels:
+      severity: critical
+      component: proxysql
+    annotations:
+      summary: "ProxySQL metrics endpoint down"
+      description: "Cannot scrape ProxySQL REST metrics on {{ $labels.instance }}."
+
+  - alert: PgBouncerDown
+    expr: up{job="pgbouncer_exporter"} == 0
+    for: 2m
+    labels:
+      severity: warning
+      component: pgbouncer
+    annotations:
+      summary: "PgBouncer exporter down"
+      description: "Cannot scrape pgbouncer_exporter on {{ $labels.instance }}."
+
+  - alert: HAProxyDown
+    expr: up{job="haproxy_exporter"} == 0
+    for: 2m
+    labels:
+      severity: warning
+      component: haproxy
+    annotations:
+      summary: "HAProxy exporter down"
+      description: "Cannot scrape haproxy_exporter on {{ $labels.instance }}."
+
+- name: dbaas_system
+  interval: 30s
+  rules:
+  - alert: NodeDown
+    expr: up{job="node_exporter"} == 0
+    for: 2m
+    labels:
+      severity: critical
+      component: system
+    annotations:
+      summary: "Node is down"
+      description: "Node {{ $labels.instance }} has been down for more than 2 minutes"
+
+  - alert: HighMemoryUsage
+    expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.90
+    for: 5m
+    labels:
+      severity: warning
+      component: system
+    annotations:
+      summary: "High memory usage"
+      description: "Memory usage is {{ $value | humanizePercentage }} on {{ $labels.instance }}"
+
+  - alert: CriticalMemoryUsage
+    expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.95
+    for: 3m
+    labels:
+      severity: critical
+      component: system
+    annotations:
+      summary: "Critical memory usage"
+      description: "Memory usage is {{ $value | humanizePercentage }} on {{ $labels.instance }}"
+
+  - alert: DiskSpaceLow
+    expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}) < 0.10
+    for: 5m
+    labels:
+      severity: warning
+      component: system
+    annotations:
+      summary: "Low disk space"
+      description: "Disk space on {{ $labels.instance }} is {{ $value | humanizePercentage }}"
+
+  - alert: CriticalCPU
+    expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+    for: 3m
+    labels:
+      severity: critical
+      component: system
+    annotations:
+      summary: "Critical CPU usage"
+      description: "CPU usage is {{ $value | humanizePercentage }} on {{ $labels.instance }}"

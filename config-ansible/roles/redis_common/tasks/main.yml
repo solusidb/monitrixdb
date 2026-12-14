@@ -1,0 +1,317 @@
+---
+# Redis Common Installation Tasks
+
+- name: Size Redis maxmemory from free RAM
+  ansible.builtin.include_tasks: memory.yml
+
+- name: Ensure /opt/tmp exists and is writable
+  become: yes
+  file:
+    path: /opt/tmp
+    state: directory
+    mode: '1777'
+    owner: root
+    group: root
+  failed_when: false
+
+- name: Display Redis installation info
+  debug:
+    msg: |
+      Installing Redis:
+        Version: {{ redis_version | default('7.2') }}
+        Port: {{ redis_port | default(6379) }}
+        Bind: {{ redis_bind | default('0.0.0.0') }}
+        Max Memory: {{ redis_maxmemory_effective | default(redis_maxmemory) | default('1gb') }}
+
+# System tuning
+- name: Set vm.overcommit_memory
+  become: yes
+  sysctl:
+    name: vm.overcommit_memory
+    value: "{{ redis_vm_overcommit_memory | default(1) }}"
+    state: present
+    reload: yes
+
+- name: Set net.core.somaxconn
+  become: yes
+  sysctl:
+    name: net.core.somaxconn
+    value: "{{ redis_somaxconn | default(65535) }}"
+    state: present
+    reload: yes
+
+- name: Disable Transparent Huge Pages
+  become: yes
+  shell: |
+    echo never > /sys/kernel/mm/transparent_hugepage/enabled
+    echo never > /sys/kernel/mm/transparent_hugepage/defrag
+  ignore_errors: yes
+  changed_when: false
+
+# Install Redis based on OS family
+- name: Install Redis on Debian/Ubuntu
+  become: yes
+  block:
+    - name: Add Redis repository key
+      apt_key:
+        url: https://packages.redis.io/gpg
+        state: present
+      ignore_errors: yes
+
+    - name: Add Redis repository
+      apt_repository:
+        repo: "deb https://packages.redis.io/deb {{ ansible_distribution_release }} main"
+        state: present
+        filename: redis
+      ignore_errors: yes
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Resolve the selected Redis version
+      ansible.builtin.include_tasks: ../../vendor_version/tasks/resolve.yml
+      vars:
+        pin_package: redis-server
+        pin_version: "{{ redis_version | default('') }}"
+        pin_repo_marker: packages.redis.io
+
+    - name: Install the selected Redis version
+      apt:
+        name:
+          - "redis-server={{ vendor_package_version }}"
+          - "redis-tools={{ vendor_package_version }}"
+        state: present
+  when: ansible_os_family == "Debian"
+
+- name: Install Redis on RedHat/CentOS
+  become: yes
+  block:
+    - name: Enable EPEL repository
+      yum:
+        name: epel-release
+        state: present
+      ignore_errors: yes
+
+    - name: Add Redis repository
+      yum_repository:
+        name: redis
+        description: Redis Repository
+        baseurl: https://packages.redis.io/rpm/
+        gpgcheck: yes
+        gpgkey: https://packages.redis.io/gpg
+        enabled: yes
+      ignore_errors: yes
+
+    - name: Install Redis
+      yum:
+        name: redis
+        state: present
+  when: ansible_os_family == "RedHat"
+
+# Create directories
+- name: Create Redis directories
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: redis
+    group: redis
+    mode: '0755'
+  loop:
+    - "{{ redis_data_dir | default('/var/lib/redis') }}"
+    - "{{ redis_log_dir | default('/var/log/redis') }}"
+    - "{{ redis_conf_dir | default('/etc/redis') }}"
+
+# Create redis user if not exists
+- name: Ensure redis group exists
+  become: yes
+  group:
+    name: redis
+    state: present
+    system: yes
+
+- name: Ensure redis user exists
+  become: yes
+  user:
+    name: redis
+    group: redis
+    home: "{{ redis_data_dir | default('/var/lib/redis') }}"
+    shell: /bin/false
+    system: yes
+    create_home: no
+
+# Install Redis Exporter for monitoring
+- name: Check if redis_exporter is installed
+  become: yes
+  stat:
+    path: /usr/local/bin/redis_exporter
+  register: redis_exporter_binary
+
+- name: Resolve Redis Exporter arch
+  set_fact:
+    redis_exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+  when: not (redis_exporter_binary.stat.exists | default(false))
+
+- name: Install Redis Exporter
+  become: yes
+  block:
+    - name: Download Redis Exporter
+      get_url:
+        url: "https://github.com/oliver006/redis_exporter/releases/download/v1.58.0/redis_exporter-v1.58.0.linux-{{ redis_exporter_arch | default('amd64') }}.tar.gz"
+        dest: /tmp/redis_exporter.tar.gz
+        mode: '0644'
+        timeout: 60
+
+    - name: Extract Redis Exporter
+      unarchive:
+        src: /tmp/redis_exporter.tar.gz
+        dest: /tmp
+        remote_src: yes
+
+    - name: Install Redis Exporter binary
+      copy:
+        src: "/tmp/redis_exporter-v1.58.0.linux-{{ redis_exporter_arch | default('amd64') }}/redis_exporter"
+        dest: /usr/local/bin/redis_exporter
+        mode: '0755'
+        remote_src: yes
+
+    - name: Create Redis Exporter systemd service
+      copy:
+        dest: /etc/systemd/system/redis_exporter.service
+        content: |
+          [Unit]
+          Description=Prometheus Redis Exporter
+          Wants=network-online.target
+          After=network-online.target redis-server.service
+
+          [Service]
+          User=redis
+          Group=redis
+          Type=simple
+          ExecStart=/usr/local/bin/redis_exporter \
+            --redis.addr=localhost:{{ redis_port | default(6379) }} \
+            {% if redis_password is defined and redis_password != '' %}--redis.password={{ redis_password }}{% endif %}
+
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+
+    - name: Reload systemd
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and Start Redis Exporter
+      systemd:
+        name: redis_exporter
+        enabled: yes
+        state: started
+  rescue:
+    - name: Warn when Redis Exporter download/install fails
+      debug:
+        msg: "Redis Exporter install skipped (download failed). Redis itself is unaffected."
+  when: not (redis_exporter_binary.stat.exists | default(false))
+
+- name: Check and fix Redis Exporter service configuration
+  become: yes
+  when: redis_exporter_binary.stat.exists | default(false)
+  block:
+    - name: Check current redis_exporter service configuration
+      command: systemctl cat redis_exporter
+      register: redis_exporter_service_check
+      changed_when: false
+      failed_when: false
+      ignore_errors: yes
+
+    - name: Display current redis_exporter configuration
+      debug:
+        msg: "Current redis_exporter service config: {{ redis_exporter_service_check.stdout | default('N/A') }}"
+      when: redis_exporter_service_check.rc == 0
+
+    - name: Check if service needs update
+      set_fact:
+        service_needs_update: >
+          {%- if redis_exporter_service_check.rc == 0 -%}
+            {%- set current_config = redis_exporter_service_check.stdout | default('') -%}
+            {%- set has_wrong_format = 'redis://' in current_config -%}
+            {%- set has_password_in_config = '--redis.password' in current_config -%}
+            {%- set password_provided = redis_password is defined and redis_password | length > 0 -%}
+            {%- if has_wrong_format or (password_provided and not has_password_in_config) or (not password_provided and has_password_in_config) -%}
+              true
+            {%- else -%}
+              false
+            {%- endif -%}
+          {%- else -%}
+            false
+          {%- endif -%}
+
+    - name: Update Redis Exporter systemd service with correct connection string
+      copy:
+        dest: /etc/systemd/system/redis_exporter.service
+        content: |
+          [Unit]
+          Description=Prometheus Redis Exporter
+          Wants=network-online.target
+          After=network-online.target redis-server.service
+
+          [Service]
+          User=redis
+          Group=redis
+          Type=simple
+          ExecStart=/usr/local/bin/redis_exporter \
+            --redis.addr=localhost:{{ redis_port | default(6379) }} \
+            {% if redis_password is defined and redis_password != '' %}--redis.password={{ redis_password }}{% endif %}
+
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      when: service_needs_update | default(false) | bool
+
+    - name: Reload systemd after service update
+      systemd:
+        daemon_reload: yes
+      when: service_needs_update | default(false) | bool
+
+    - name: Restart Redis Exporter after configuration update
+      systemd:
+        name: redis_exporter
+        state: restarted
+      when: service_needs_update | default(false) | bool
+
+- name: Redis common installation completed
+  debug:
+    msg: "Redis common components installed successfully"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

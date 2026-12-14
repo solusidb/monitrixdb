@@ -1,0 +1,116 @@
+---
+- name: Systemd daemon reload
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Restart node exporter openrc
+  become: yes
+  shell: rc-update add node_exporter default || true; rc-service node_exporter restart
+  failed_when: false
+  when: ansible_service_mgr | default('') == 'openrc'
+
+- name: Restart postgres exporter openrc
+  become: yes
+  shell: rc-update add postgres_exporter default || true; rc-service postgres_exporter restart
+  failed_when: false
+  when: ansible_service_mgr | default('') == 'openrc'
+
+- name: Restart node exporter
+  become: yes
+  systemd:
+    name: node_exporter
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  register: restart_node_exporter_result
+  failed_when: false
+  when: ansible_system != 'Darwin'
+
+- name: Warn if node exporter restart failed
+  debug:
+    msg: "Skipping node_exporter restart: {{ restart_node_exporter_result.msg | default('unknown error') }}"
+  when:
+    - ansible_system != 'Darwin'
+    - restart_node_exporter_result is defined
+    - restart_node_exporter_result.failed | default(false)
+
+- name: Restart postgres exporter
+  become: yes
+  systemd:
+    name: "{{ postgres_exporter_effective_service | default('postgres_exporter') }}"
+    state: restarted
+    enabled: true
+  register: restart_postgres_exporter_result
+  failed_when: false
+  when: ansible_system != 'Darwin'
+
+- name: Warn if postgres exporter restart failed
+  debug:
+    msg: "Skipping postgres_exporter restart: {{ restart_postgres_exporter_result.msg | default('unknown error') }}"
+  when:
+    - ansible_system != 'Darwin'
+    - restart_postgres_exporter_result is defined
+    - restart_postgres_exporter_result.failed | default(false)
+
+- name: Restart haproxy exporter openrc
+  become: yes
+  shell: rc-update add haproxy_exporter default || true; rc-service haproxy_exporter restart
+  failed_when: false
+  when: ansible_service_mgr | default('') == 'openrc'
+
+- name: Restart haproxy exporter
+  become: yes
+  systemd:
+    name: "{{ haproxy_exporter_effective_service | default('haproxy_exporter') }}"
+    state: restarted
+    enabled: true
+  register: restart_haproxy_exporter_result
+  failed_when: false
+  when: ansible_system != 'Darwin'
+
+- name: Warn if haproxy exporter restart failed
+  debug:
+    msg: "Skipping haproxy_exporter restart: {{ restart_haproxy_exporter_result.msg | default('unknown error') }}"
+  when:
+    - ansible_system != 'Darwin'
+    - restart_haproxy_exporter_result is defined
+    - restart_haproxy_exporter_result.failed | default(false)
+
+- name: Restart pgbouncer exporter openrc
+  become: yes
+  shell: rc-update add pgbouncer_exporter default || true; rc-service pgbouncer_exporter restart
+  failed_when: false
+  when: ansible_service_mgr | default('') == 'openrc'
+
+- name: Restart pgbouncer exporter
+  become: yes
+  systemd:
+    name: "{{ pgbouncer_exporter_effective_service | default('pgbouncer_exporter') }}"
+    state: restarted
+    enabled: true
+  register: restart_pgbouncer_exporter_result
+  failed_when: false
+  when: ansible_system != 'Darwin'
+
+- name: Warn if pgbouncer exporter restart failed
+  debug:
+    msg: "Skipping pgbouncer_exporter restart: {{ restart_pgbouncer_exporter_result.msg | default('unknown error') }}"
+  when:
+    - ansible_system != 'Darwin'
+    - restart_pgbouncer_exporter_result is defined
+    - restart_pgbouncer_exporter_result.failed | default(false)
+
+- name: Restart clickhouse exporter openrc
+  become: yes
+  shell: rc-update add clickhouse_exporter default || true; rc-service clickhouse_exporter restart
+  failed_when: false
+  when: ansible_service_mgr | default('') == 'openrc'
+
+- name: Restart clickhouse exporter
+  become: yes
+  systemd:
+    name: clickhouse_exporter
+    state: restarted
+    enabled: true
+  when: ansible_system != 'Darwin'

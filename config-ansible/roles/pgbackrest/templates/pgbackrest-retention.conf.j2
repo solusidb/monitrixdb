@@ -1,0 +1,23 @@
+[global]
+# Default retention policy for repo1.
+# Values may be overridden by Ansible variables:
+#   retention_full, retention_diff, retention_archive
+repo1-retention-full={{ retention_full | default(7) }}
+repo1-retention-diff={{ retention_diff | default(2) }}
+repo1-retention-archive={{ retention_archive | default(14) }}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

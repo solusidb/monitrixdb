@@ -1,0 +1,162 @@
+---
+# MySQL / MariaDB / Percona / Galera TLS
+# Drops certs under /etc/mysql/ssl and a conf.d snippet; restarts mysqld/mariadb.
+
+- name: Detect MySQL SSL drop-in directory
+  become: yes
+  shell: |
+    if [ -d /etc/mysql/mysql.conf.d ]; then
+      echo /etc/mysql/mysql.conf.d
+    elif [ -d /etc/mysql/conf.d ]; then
+      echo /etc/mysql/conf.d
+    elif [ -d /etc/my.cnf.d ]; then
+      echo /etc/my.cnf.d
+    else
+      mkdir -p /etc/mysql/conf.d
+      echo /etc/mysql/conf.d
+    fi
+  register: mysql_conf_d
+  changed_when: false
+
+- name: Create MySQL SSL directory
+  become: yes
+  file:
+    path: "{{ mysql_ssl_dir | default('/etc/mysql/ssl') }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0700'
+  ignore_errors: yes
+
+- name: Ensure MySQL SSL directory owned by mysql (fallback root)
+  become: yes
+  file:
+    path: "{{ mysql_ssl_dir | default('/etc/mysql/ssl') }}"
+    state: directory
+    mode: '0700'
+
+- name: Copy MySQL server certificate
+  become: yes
+  copy:
+    content: "{{ ssl_cert_content }}"
+    dest: "{{ mysql_ssl_dir | default('/etc/mysql/ssl') }}/server-cert.pem"
+    owner: mysql
+    group: mysql
+    mode: '0600'
+  when: ssl_cert_content is defined
+  ignore_errors: yes
+
+- name: Copy MySQL server private key
+  become: yes
+  copy:
+    content: "{{ ssl_key_content }}"
+    dest: "{{ mysql_ssl_dir | default('/etc/mysql/ssl') }}/server-key.pem"
+    owner: mysql
+    group: mysql
+    mode: '0600'
+  when: ssl_key_content is defined
+  ignore_errors: yes
+
+- name: Copy MySQL CA certificate
+  become: yes
+  copy:
+    content: "{{ ssl_ca_content }}"
+    dest: "{{ mysql_ssl_dir | default('/etc/mysql/ssl') }}/ca.pem"
+    owner: mysql
+    group: mysql
+    mode: '0644'
+  when: ssl_ca_content is defined
+  ignore_errors: yes
+
+- name: Generate self-signed MySQL certificate if not provided
+  become: yes
+  shell: |
+    SSL_DIR="{{ mysql_ssl_dir | default('/etc/mysql/ssl') }}"
+    cd "$SSL_DIR"
+    if [ ! -f server-key.pem ]; then
+      openssl genrsa -out server-key.pem 4096
+      chmod 600 server-key.pem
+    fi
+    if [ ! -f server-cert.pem ]; then
+      openssl req -new -x509 -days 365 -key server-key.pem -out server-cert.pem \
+        -subj "/CN={{ ansible_hostname }}/O=dbOne/C=ID"
+      chmod 600 server-cert.pem
+    fi
+    if [ ! -f ca.pem ]; then
+      cp server-cert.pem ca.pem
+      chmod 644 ca.pem
+    fi
+    chown mysql:mysql "$SSL_DIR"/* 2>/dev/null || true
+  when: ssl_cert_content is not defined
+
+- name: Write MySQL SSL conf.d snippet
+  become: yes
+  copy:
+    dest: "{{ mysql_conf_d.stdout }}/99-dbone-ssl.cnf"
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by dbOne apply_ssl
+      [mysqld]
+      ssl-ca = {{ mysql_ssl_dir | default('/etc/mysql/ssl') }}/ca.pem
+      ssl-cert = {{ mysql_ssl_dir | default('/etc/mysql/ssl') }}/server-cert.pem
+      ssl-key = {{ mysql_ssl_dir | default('/etc/mysql/ssl') }}/server-key.pem
+      {% if ssl_mode | default('require') in ['require', 'verify-ca', 'verify-full'] %}
+      require_secure_transport = ON
+      {% else %}
+      require_secure_transport = OFF
+      {% endif %}
+      {% if min_tls_version is defined and min_tls_version %}
+      tls_version = {{ min_tls_version | regex_replace('^TLS', 'TLSv') | regex_replace('TLSvv', 'TLSv') }}
+      {% endif %}
+
+- name: Detect MySQL service name
+  become: yes
+  shell: |
+    if systemctl list-unit-files | grep -q '^mysqld\.service'; then
+      echo mysqld
+    elif systemctl list-unit-files | grep -q '^mysql\.service'; then
+      echo mysql
+    elif systemctl list-unit-files | grep -q '^mariadb\.service'; then
+      echo mariadb
+    else
+      echo mysql
+    fi
+  register: mysql_svc
+  changed_when: false
+
+- name: Restart MySQL to apply TLS
+  become: yes
+  systemd:
+    name: "{{ mysql_svc.stdout }}"
+    state: restarted
+  register: mysql_restart
+
+- name: Wait for MySQL to accept connections
+  become: yes
+  shell: |
+    for i in $(seq 1 30); do
+      if mysqladmin ping --silent 2>/dev/null || mysqladmin ping -uroot --silent 2>/dev/null; then
+        echo "MySQL is ready"
+        exit 0
+      fi
+      sleep 2
+    done
+    echo "MySQL did not become ready"
+    exit 1
+  register: mysql_ready
+  changed_when: false
+
+- name: Verify TLS variables (best-effort)
+  become: yes
+  shell: |
+    mysql -N -e "SHOW VARIABLES WHERE Variable_name IN ('have_ssl','ssl_ca','ssl_cert','require_secure_transport');" 2>/dev/null \
+      || mysql -uroot -N -e "SHOW VARIABLES WHERE Variable_name IN ('have_ssl','ssl_ca','ssl_cert','require_secure_transport');" 2>/dev/null \
+      || true
+  register: mysql_ssl_vars
+  changed_when: false
+
+- name: Display MySQL SSL status
+  debug:
+    msg: "{{ mysql_ssl_vars.stdout_lines | default([]) }}"

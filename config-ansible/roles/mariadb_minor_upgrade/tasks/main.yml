@@ -1,0 +1,89 @@
+---
+# MariaDB / Galera minor version upgrade (one node).
+# Usage: pass mariadb_upgrade_target_version (e.g. 10.11, 11.0) and optionally
+# mariadb_upgrade_service_name (mariadb | mysql).
+
+- name: Set target version for upgrade
+  set_fact:
+    _target_version: "{{ mariadb_upgrade_target_version | default('10.11') }}"
+    _service_name: "{{ mariadb_upgrade_service_name | default('mariadb') }}"
+
+- name: Map target version for mariadb_repo_setup (e.g. 11 -> 11.4)
+  set_fact:
+    _repo_version: "{{ '11.4' if (_target_version | string) in ['11', '11.0'] else (_target_version | string) }}"
+
+- name: Ensure mariadb_repo_setup is present
+  become: yes
+  get_url:
+    url: "https://downloads.mariadb.com/MariaDB/mariadb_repo_setup"
+    dest: "/usr/local/bin/mariadb_repo_setup"
+    mode: "0755"
+    force: yes
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Stop MariaDB/MySQL service for upgrade
+  become: yes
+  systemd:
+    name: "{{ _service_name }}"
+    state: stopped
+  ignore_errors: yes
+
+- name: Wait for service to stop
+  pause:
+    seconds: 5
+
+- name: Run mariadb_repo_setup for target version
+  become: yes
+  command: >
+    /usr/local/bin/mariadb_repo_setup
+    --mariadb-server-version="mariadb-{{ _repo_version }}"
+    --skip-maxscale
+    --skip-tools
+  changed_when: false
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Update apt cache
+  become: yes
+  apt:
+    update_cache: yes
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Upgrade MariaDB server packages
+  become: yes
+  apt:
+    name:
+      - mariadb-server
+      - mariadb-client
+      - mariadb-common
+    state: latest
+    force: yes
+  when: ansible_facts['os_family'] == "Debian"
+  register: apt_upgrade
+
+- name: Start MariaDB/MySQL service
+  become: yes
+  systemd:
+    name: "{{ _service_name }}"
+    state: started
+
+- name: Wait for service to listen
+  wait_for:
+    port: 3306
+    delay: 3
+    timeout: 60
+
+- name: Run mysql_upgrade (socket auth)
+  become: yes
+  command: mysql_upgrade -u root
+  changed_when: false
+  failed_when: false
+
+- name: Verify MariaDB version
+  become: yes
+  command: mysql -V
+  register: mysql_version_out
+  changed_when: false
+
+- name: Display new version
+  debug:
+    msg: "MariaDB upgraded: {{ mysql_version_out.stdout }}"

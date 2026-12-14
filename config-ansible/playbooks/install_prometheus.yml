@@ -1,0 +1,44 @@
+---
+# Playbook untuk install Prometheus Server saja
+# Bisa digunakan dengan inventory file untuk install di server terpisah
+#
+# Usage examples:
+#   # Install di server monitoring
+#   ansible-playbook -i inventory.yml install_prometheus.yml --limit monitoring
+#
+#   # Install di server backend
+#   ansible-playbook -i inventory.yml install_prometheus.yml --limit backend
+
+- name: Install Prometheus Server
+  hosts: all
+  become: yes
+  vars:
+    prometheus_version: "2.53.1"
+    prometheus_port: 9090
+
+  roles:
+    - role: prometheus_server
+      vars:
+        prometheus_skip_installation: false
+
+  post_tasks:
+    - name: Display installation summary
+      debug:
+        msg: |
+          ============================================
+          Prometheus Installation Summary for {{ inventory_hostname }}
+          ============================================
+          
+          Prometheus Server:
+            - Version: {{ prometheus_version }}
+            - Port: {{ prometheus_port }}
+            - URL: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ prometheus_port }}
+            - Status: Check with 'systemctl status prometheus'
+            - Config: /etc/prometheus/prometheus.yml
+            - Data: /var/lib/prometheus
+          
+          Next Steps:
+            1. Configure Prometheus targets in /etc/prometheus/prometheus.yml
+            2. Access Prometheus UI: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ prometheus_port }}
+          
+          ============================================

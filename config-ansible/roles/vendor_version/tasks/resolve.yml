@@ -1,0 +1,36 @@
+# Require pin_package and pin_version. pin_repo_marker prefers that repo when the
+# same version line exists in more than one place.
+- name: Resolve the selected database package version
+  become: yes
+  shell: |
+    set -euo pipefail
+    pkg="{{ pin_package }}"
+    prefix=$(printf '%s' "{{ pin_version }}" | sed 's/[.[\*^$()+?{|]/\\&/g')
+    pattern="^([[:digit:]]+:)?${prefix}([.+~-]|$).*"
+    vendor=$(apt-cache madison "$pkg" | awk -v repo="{{ pin_repo_marker | default('') }}" 'repo != "" && index($0, repo) { print $3 }' | grep -E "$pattern" | head -1 || true)
+    if [ -n "$vendor" ]; then
+      printf '%s\n' "$vendor"
+      exit 0
+    fi
+    apt-cache madison "$pkg" | awk '{ print $3 }' | grep -E "$pattern" | head -1 || true
+  args:
+    executable: /bin/bash
+  register: vendor_pin_resolved
+  changed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Refuse a database package that is not the selected version
+  fail:
+    msg: >-
+      {{ pin_package }} {{ pin_version }} is not available.
+      Refusing to install a different version from the operating system.
+  when:
+    - ansible_os_family == "Debian"
+    - vendor_pin_resolved.stdout | default('') | length == 0
+
+- name: Record the exact package version to install
+  set_fact:
+    vendor_package_version: "{{ vendor_pin_resolved.stdout }}"
+  when:
+    - ansible_os_family == "Debian"
+    - vendor_pin_resolved.stdout | default('') | length > 0

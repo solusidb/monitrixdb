@@ -1,0 +1,10 @@
+---
+# Microsoft SQL Server on Linux (standalone VM)
+mssql_port: 1433
+mssql_sa_password: ""
+mssql_pid: "Developer"  # Evaluation | Developer | Express | Web | Standard | Enterprise
+mssql_version: "2022"   # 2022 | 2019
+mssql_data_dir: "/var/opt/mssql"
+mssql_listen_address: "0.0.0.0"
+mssql_accept_eula: true
+mssql_install_tools: true

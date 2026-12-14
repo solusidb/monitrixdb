@@ -1,0 +1,52 @@
+---
+# SYNC POINT 3: Bootstrap Verification
+# Verify Node 1 is fully operational before joining other nodes
+# Use Unix socket (no password) so root with auth_socket works on Debian/Percona
+
+- name: "[SYNC POINT 3] Verify bootstrap node status"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} -e "SHOW STATUS LIKE 'wsrep_%';" | grep -E 'wsrep_cluster_size|wsrep_cluster_status|wsrep_local_state_comment'
+  register: bootstrap_status
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[SYNC POINT 3] Display bootstrap verification summary"
+  debug:
+    msg: "{{ bootstrap_status.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+    - bootstrap_status is defined
+
+# Ensure MySQL listens on 0.0.0.0 (or *) so join nodes can connect; fail early with clear message
+- name: "[SYNC POINT 3] Verify MySQL listening on all interfaces (required for join nodes)"
+  become: yes
+  shell: |
+    PORT={{ mysql_port | default(3306) }}
+    if command -v ss >/dev/null 2>&1; then
+      ss -tlnp | grep -E ":$PORT\\s" || true
+    else
+      netstat -tlnp 2>/dev/null | grep -E ":$PORT\\s" || true
+    fi
+  register: bootstrap_listen_check
+  changed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[SYNC POINT 3] Fail with clear message if MySQL not listening on 0.0.0.0"
+  fail:
+    msg: |
+      Bootstrap MySQL is not listening on 0.0.0.0:{{ mysql_port | default(3306) }}. Join nodes cannot connect.
+      Current listen: {{ bootstrap_listen_check.stdout | default('(none)') }}
+      Fix: set mysql_bind_address to 0.0.0.0 and re-run Phase 2 + Phase 3. Also ensure firewall allows 3306,4444,4567,4568 from join nodes.
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+    - bootstrap_listen_check.stdout is defined
+    - bootstrap_listen_check.stdout is not search('0.0.0.0')
+    - bootstrap_listen_check.stdout is not search('*')

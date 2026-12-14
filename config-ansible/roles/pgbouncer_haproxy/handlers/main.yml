@@ -1,0 +1,48 @@
+---
+- name: restart pgbouncer
+  become: yes
+  systemd:
+    name: pgbouncer
+    state: restarted
+    daemon_reload: yes
+
+- name: restart haproxy
+  become: yes
+  systemd:
+    name: haproxy
+    state: restarted
+    daemon_reload: yes
+
+- name: restart etcd
+  become: yes
+  systemd:
+    name: etcd
+    state: restarted
+    daemon_reload: yes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

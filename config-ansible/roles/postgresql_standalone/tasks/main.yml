@@ -1,0 +1,380 @@
+---
+# PostgreSQL standalone (systemd) — no Patroni, no etcd
+- name: Announce PostgreSQL standalone mode
+  debug:
+    msg: |
+      PostgreSQL STANDALONE — no Patroni, no etcd
+      version={{ postgresql_version | default('16') }} port={{ postgresql_port | default(5432) }}
+
+# So sibling role prometheus_exporters installs postgres_exporter (9187) when run after this role.
+- name: Enable postgres exporter install for subsequent prometheus_exporters role
+  set_fact:
+    prometheus_exporter_install_postgres: true
+    postgresql_listen_addresses: "{{ postgresql_listen_addresses | default('0.0.0.0') }}"
+
+- name: Require Debian/Ubuntu for standalone role (lab/demo path)
+  fail:
+    msg: "postgresql_standalone currently supports Debian/Ubuntu only."
+  when: ansible_os_family != "Debian"
+
+- name: Resolve node IPv4 when ansible_default_ipv4 is missing
+  when: (ansible_default_ipv4 | default({}))['address'] | default('') | length == 0
+  set_fact:
+    ansible_default_ipv4:
+      address: "{{ __resolved_node_ip }}"
+  vars:
+    __ip_candidates:
+      - "{{ inventory_hostname | default('') }}"
+      - "{{ ansible_host | default('') }}"
+      - "{{ (ansible_all_ipv4_addresses | default([]) | reject('match', '^127\\.') | list | first) | default('') }}"
+    __resolved_node_ip: >-
+      {{
+        __ip_candidates
+        | select('match', '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$')
+        | list
+        | first
+        | default('127.0.0.1')
+      }}
+
+- name: Normalize version / paths
+  set_fact:
+    postgresql_version: "{{ postgresql_version | default('16') | string }}"
+    postgresql_port: "{{ postgresql_port | default(5432) | int }}"
+    postgres_password: "{{ postgres_password | default(node_config.db_password | default('postgres')) }}"
+    _raw_data_directory: "{{ (data_directory | default('') | string | trim) }}"
+
+# Standalone uses Debian/Ubuntu pg_createcluster layout. Wizard/Patroni often send
+# /var/lib/postgresql/data which is empty and breaks postgresql@VER-main.
+- name: Resolve Debian data directory for standalone
+  set_fact:
+    data_directory: "/var/lib/postgresql/{{ postgresql_version }}/main"
+  when: >
+    (_raw_data_directory | length == 0)
+    or (_raw_data_directory == '/var/lib/postgresql/data')
+    or (_raw_data_directory is match('^/var/lib/postgresql/data/?$'))
+    or (_raw_data_directory is match('^/var/lib/postgresql/data/'))
+
+- name: Keep custom data directory when not Patroni default
+  set_fact:
+    data_directory: "{{ _raw_data_directory }}"
+  when: data_directory is not defined
+
+- name: Size shared_buffers for this node (cgroup-aware)
+  include_tasks: memory.yml
+
+- name: Ensure en_US.UTF-8 locale
+  become: yes
+  shell: |
+    set -e
+    if locale -a 2>/dev/null | grep -qiE 'en_US\.(utf8|UTF-8)'; then exit 0; fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq locales
+    sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen || true
+    grep -qE '^en_US\.UTF-8 UTF-8' /etc/locale.gen || echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+    locale-gen en_US.UTF-8
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+
+- name: Install prerequisites
+  become: yes
+  apt:
+    name: [ca-certificates, curl, gnupg, lsb-release, python3]
+    state: present
+    update_cache: yes
+
+- name: Map Ubuntu/Debian codename for PGDG
+  set_fact:
+    pgdg_codename: >-
+      {{
+        'noble' if ansible_distribution_major_version | int >= 24
+        else ('jammy' if ansible_distribution_major_version | int >= 22
+        else ('focal' if ansible_distribution_major_version | int >= 20
+        else (ansible_distribution_release | default('jammy'))))
+      }}
+
+- name: Add PGDG apt key
+  become: yes
+  shell: |
+    set -euo pipefail
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
+  args:
+    executable: /bin/bash
+    creates: /etc/apt/trusted.gpg.d/pgdg.gpg
+
+- name: Add PGDG repository
+  become: yes
+  apt_repository:
+    repo: "deb [signed-by=/etc/apt/trusted.gpg.d/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt/ {{ pgdg_codename }}-pgdg main"
+    filename: pgdg
+    state: present
+    update_cache: yes
+
+- name: Stop conflicting Patroni/etcd if present (standalone must own the port)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: no
+  loop: [patroni, etcd]
+  failed_when: false
+
+- name: Optionally wipe data directory (force clean)
+  become: yes
+  file:
+    path: "{{ data_directory }}"
+    state: absent
+  when: force_clean_install | default(false) | bool
+
+- name: Install PostgreSQL packages
+  become: yes
+  apt:
+    name:
+      - "postgresql-{{ postgresql_version }}"
+      - "postgresql-client-{{ postgresql_version }}"
+      - "postgresql-contrib-{{ postgresql_version }}"
+    state: present
+    update_cache: yes
+
+- name: Check Debian cluster config and data
+  become: yes
+  stat:
+    path: "{{ item }}"
+  loop:
+    - "/etc/postgresql/{{ postgresql_version }}/main/postgresql.conf"
+    - "{{ data_directory }}/PG_VERSION"
+  register: pg_layout
+
+- name: Set layout facts
+  set_fact:
+    pg_conf_exists: "{{ pg_layout.results[0].stat.exists }}"
+    pg_data_exists: "{{ pg_layout.results[1].stat.exists }}"
+
+# Debian/Ubuntu: meta postgresql.service is a oneshot; real server is postgresql@VER-main.
+# Lab wipes / wrong Patroni datadir often leave conf without a real PG_VERSION cluster.
+- name: Ensure Debian/Ubuntu cluster is registered (pg_createcluster or rebuild conf)
+  become: yes
+  shell: |
+    set -euo pipefail
+    VER="{{ postgresql_version }}"
+    DATADIR="{{ data_directory }}"
+    PORT="{{ postgresql_port }}"
+    CONFDIR="/etc/postgresql/${VER}/main"
+    CONF="${CONFDIR}/postgresql.conf"
+
+    mkdir -p "${CONFDIR}/conf.d"
+
+    # Always init/recreate when data is missing — even if package left a postgresql.conf.
+    if [ ! -f "${DATADIR}/PG_VERSION" ]; then
+      systemctl stop "postgresql@${VER}-main" 2>/dev/null || true
+      pg_dropcluster "${VER}" main --stop 2>/dev/null || true
+      # Remove empty/wrong dirs left by Patroni default path overrides
+      rm -rf "${DATADIR}"
+      rm -rf /var/lib/postgresql/data
+      # Do not pass --start; conf.d overrides are applied then unit started.
+      if ! pg_createcluster "${VER}" main --datadir="${DATADIR}" --port="${PORT}" --locale=en_US.UTF-8; then
+        pg_createcluster "${VER}" main --datadir="${DATADIR}" --port="${PORT}" --locale=C.UTF-8
+      fi
+      # Neutralize any leftover Patroni-style override before first start
+      rm -f "${CONFDIR}/conf.d/99-dbone-standalone.conf"
+      echo "pg_createcluster done datadir=${DATADIR}"
+      exit 0
+    fi
+
+    if [ -f "${CONF}" ]; then
+      # Ensure conf data_directory matches our Debian path (drop wrong overrides later via conf.d)
+      echo "cluster config + data present"
+      exit 0
+    fi
+
+    # Data exists but config was wiped — recreate minimal Debian layout pointing at it.
+    printf '%s\n' \
+      "# Managed by dbOne postgresql_standalone (rebuilt after missing conf)" \
+      "data_directory = '${DATADIR}'" \
+      "hba_file = '${CONFDIR}/pg_hba.conf'" \
+      "ident_file = '${CONFDIR}/pg_ident.conf'" \
+      "external_pid_file = '/var/run/postgresql/${VER}-main.pid'" \
+      "port = ${PORT}" \
+      "max_connections = 100" \
+      "shared_buffers = 128MB" \
+      "unix_socket_directories = '/var/run/postgresql'" \
+      "include_dir = 'conf.d'" \
+      > "${CONF}"
+    touch "${CONFDIR}/pg_ident.conf"
+    if [ ! -f "${CONFDIR}/pg_hba.conf" ]; then
+      printf '%s\n' \
+        'local   all             postgres                                peer' \
+        'local   all             all                                     peer' \
+        'host    all             all             127.0.0.1/32            scram-sha-256' \
+        'host    all             all             ::1/128                 scram-sha-256' \
+        > "${CONFDIR}/pg_hba.conf"
+    fi
+    chown -R postgres:postgres "${CONFDIR}"
+    systemctl daemon-reload || true
+    echo "rebuilt missing postgresql.conf for existing data"
+  args:
+    executable: /bin/bash
+  register: pg_cluster_ensure
+
+- name: Ensure data directory ownership
+  become: yes
+  file:
+    path: "{{ data_directory }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Ensure PostgreSQL conf.d exists
+  become: yes
+  file:
+    path: "/etc/postgresql/{{ postgresql_version }}/main/conf.d"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Write postgresql.conf overrides
+  become: yes
+  copy:
+    dest: "/etc/postgresql/{{ postgresql_version }}/main/conf.d/99-dbone-standalone.conf"
+    owner: postgres
+    group: postgres
+    mode: "0644"
+    content: |
+      listen_addresses = '{{ postgresql_listen_addresses }}'
+      port = {{ postgresql_port }}
+      data_directory = '{{ data_directory }}'
+      max_connections = {{ postgresql_max_connections }}
+      shared_buffers = {{ postgresql_shared_buffers }}
+      password_encryption = scram-sha-256
+  notify: restart postgresql
+
+- name: Deploy pg_hba.conf
+  become: yes
+  template:
+    src: pg_hba.conf.j2
+    dest: "/etc/postgresql/{{ postgresql_version }}/main/pg_hba.conf"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: reload postgresql
+
+- name: Flush handlers so config is applied before start/wait
+  meta: flush_handlers
+
+- name: Ensure cluster unit postgresql@VER-main is enabled and started
+  become: yes
+  shell: |
+    set -euo pipefail
+    VER="{{ postgresql_version }}"
+    UNIT="postgresql@${VER}-main"
+    PORT="{{ postgresql_port }}"
+    systemctl daemon-reload || true
+    systemctl enable "${UNIT}" || true
+    if sudo -u postgres /usr/lib/postgresql/${VER}/bin/pg_isready -h 127.0.0.1 -p "${PORT}" >/dev/null 2>&1; then
+      echo "already accepting connections"
+      exit 0
+    fi
+    if ! systemctl start "${UNIT}"; then
+      echo "systemctl start ${UNIT} failed" >&2
+      systemctl status "${UNIT}" --no-pager -l || true
+      journalctl -u "${UNIT}" --no-pager -n 40 || true
+      LOG="/var/log/postgresql/postgresql-${VER}-main.log"
+      [ -f "${LOG}" ] && tail -n 80 "${LOG}" >&2 || true
+      pg_ctlcluster "${VER}" main stop --force 2>/dev/null || true
+      pg_ctlcluster "${VER}" main start
+    fi
+  args:
+    executable: /bin/bash
+
+- name: Ensure meta postgresql unit is enabled
+  become: yes
+  systemd:
+    name: postgresql
+    state: started
+    enabled: yes
+  failed_when: false
+
+- name: Wait for PostgreSQL to accept connections
+  become: yes
+  shell: >
+    sudo -u postgres /usr/lib/postgresql/{{ postgresql_version }}/bin/pg_isready
+    -h 127.0.0.1 -p {{ postgresql_port }}
+  register: pg_ready
+  retries: 30
+  delay: 2
+  until: pg_ready.rc == 0
+  changed_when: false
+
+- name: Stage postgres password file
+  become: yes
+  copy:
+    content: "{{ postgres_password | string }}"
+    dest: /var/tmp/.dbone_pg_pass
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  no_log: true
+
+# NOTE: do NOT use become_user=postgres on lab images — Ansible ACL tmp
+# (chmod A+user:postgres) fails there. Stay root and sudo -u postgres.
+# no_log left OFF here so ACL/sudo failures are visible; password lives only in the file.
+- name: Set postgres user password (scram)
+  become: yes
+  shell: |
+    set -euo pipefail
+    python3 - <<'PY'
+    from pathlib import Path
+    import subprocess
+    import sys
+    path = Path("/var/tmp/.dbone_pg_pass")
+    try:
+        pw = path.read_text().rstrip("\n")
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    if not pw:
+        sys.stderr.write("postgres password is empty\n")
+        sys.exit(2)
+    esc = pw.replace("'", "''")
+    port = "{{ postgresql_port }}"
+    sql = "ALTER USER postgres WITH PASSWORD '{0}'".format(esc)
+    r = subprocess.run(
+        [
+            "sudo", "-n", "-u", "postgres",
+            "psql", "-p", str(port), "-v", "ON_ERROR_STOP=1", "-c", sql,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr or r.stdout or "psql ALTER USER failed\n")
+        sys.exit(r.returncode)
+    print("postgres password updated (scram)")
+    PY
+  args:
+    executable: /bin/bash
+  register: pg_pwd_set
+  failed_when: pg_pwd_set.rc != 0
+  # Password is not in argv/stdout; keep failure msg visible in job logs
+  no_log: false
+
+- name: Enable requested extensions in postgres DB
+  become: yes
+  shell: |
+    sudo -n -u postgres psql -p {{ postgresql_port }} -d postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS "{{ item }}";'
+  loop: "{{ extensions | default([]) }}"
+  when: (extensions | default([]) | length) > 0
+  failed_when: false
+
+- name: Show standalone summary
+  debug:
+    msg: |
+      PostgreSQL standalone ready on {{ ansible_default_ipv4.address }}:{{ postgresql_port }}
+      data_directory={{ data_directory }}
+      version={{ postgresql_version }}

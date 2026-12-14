@@ -1,0 +1,1378 @@
+---
+# MySQL Replication Role
+# This role installs MySQL/MariaDB/Percona and configures primary-replica replication
+
+- name: Ensure temporary directories exist and are writable
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "1777"
+    owner: root
+    group: root
+  loop:
+    - /tmp
+    - /var/tmp
+    - /opt/tmp
+  ignore_errors: yes
+
+- name: Clean up old temporary files to free space
+  become: yes
+  shell: |
+    # Clean up old temp files (older than 7 days)
+    find /tmp -type f -mtime +7 -delete 2>/dev/null || true
+    find /var/tmp -type f -mtime +7 -delete 2>/dev/null || true
+    find /opt/tmp -type f -mtime +7 -delete 2>/dev/null || true
+    # Clean up old logs
+    find /var/log -name "*.log" -type f -mtime +30 -delete 2>/dev/null || true
+    find /var/log -name "*.gz" -type f -mtime +30 -delete 2>/dev/null || true
+    # Clean up package cache if disk is very full
+    if [ $(df / | tail -1 | awk '{print $5}' | sed 's/%//') -gt 95 ]; then
+      apt-get clean 2>/dev/null || true
+      yum clean all 2>/dev/null || true
+      dnf clean all 2>/dev/null || true
+    fi
+  ignore_errors: yes
+  changed_when: false
+
+- name: Determine OS family
+  set_fact:
+    os_family: "{{ ansible_os_family | lower }}"
+
+- name: Detect package manager
+  become: yes
+  shell: |
+    if command -v apt-get &> /dev/null; then
+      echo "apt"
+    elif command -v dnf &> /dev/null; then
+      echo "dnf"
+    elif command -v yum &> /dev/null; then
+      echo "yum"
+    elif command -v zypper &> /dev/null; then
+      echo "zypper"
+    else
+      echo "unknown"
+    fi
+  register: pkg_manager
+  changed_when: false
+  failed_when: false
+  when: ansible_system != "Darwin"
+
+# ============================================
+# CLEANUP EXISTING INSTALLATION (if requested)
+# ============================================
+- name: Check for existing MySQL installations
+  become: yes
+  shell: |
+    PKG_MGR="{{ pkg_manager.stdout | default('unknown') }}"
+    FOUND=""
+    
+    case "$PKG_MGR" in
+      apt)
+        if dpkg -l | grep -qE '^ii.*(mysql|mariadb)'; then
+          FOUND="mysql"
+        fi
+        ;;
+      dnf|yum)
+        if rpm -qa | grep -qE '^(mysql|mariadb|percona)'; then
+          FOUND="mysql"
+        fi
+        ;;
+      zypper)
+        if rpm -qa | grep -qE '^(mysql|mariadb)'; then
+          FOUND="mysql"
+        fi
+        ;;
+    esac
+    
+    if [ -d "{{ mysql_data_directory }}" ] && [ "$(ls -A {{ mysql_data_directory }})" ]; then
+      FOUND="${FOUND} data"
+    fi
+    
+    echo "$FOUND"
+  register: existing_installations
+  changed_when: false
+  failed_when: false
+  when: force_clean_install | default(false) | bool
+
+- name: Stop existing MySQL services
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - mysql
+    - mariadb
+    - mysqld
+  ignore_errors: yes
+  when:
+    - force_clean_install | default(false) | bool
+    - (existing_installations.stdout | default('')) != ""
+
+- name: Remove existing MySQL packages
+  become: yes
+  package:
+    name: "{{ item }}"
+    state: absent
+  loop:
+    - mysql-server
+    - mysql-common
+    - mariadb-server
+    - mariadb-common
+    - percona-server-server
+  ignore_errors: yes
+  when:
+    - force_clean_install | default(false) | bool
+    - (existing_installations.stdout | default('')) != ""
+
+- name: Remove MySQL data directory
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    state: absent
+  when:
+    - force_clean_install | default(false) | bool
+    - (existing_installations.stdout | default('')) != ""
+    - ((existing_installations.stdout | default('')) | regex_search('data')) | default(false) | bool
+
+# ============================================
+# INSTALL MYSQL/MARIADB/PERCONA
+# ============================================
+- name: Wait for dpkg lock to be available (Debian/Ubuntu)
+  become: yes
+  shell: |
+    timeout=300
+    elapsed=0
+    while [ $elapsed -lt $timeout ]; do
+      if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        exit 0
+      fi
+      sleep 5
+      elapsed=$((elapsed + 5))
+    done
+    exit 1
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_install_software | default(true)
+  ignore_errors: yes
+  register: dpkg_lock_wait
+  failed_when: false
+  changed_when: false
+
+- name: Update apt cache (Debian/Ubuntu)
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_install_software | default(true)
+  retries: 3
+  delay: 10
+  register: apt_update_result
+  until: apt_update_result is succeeded
+  ignore_errors: yes
+
+- name: Resolve the selected MySQL family version
+  ansible.builtin.include_tasks: ../../vendor_version/tasks/resolve.yml
+  vars:
+    pin_package: "{{ 'mariadb-server' if mysql_vendor == 'mariadb' else ('percona-server-server' if mysql_vendor == 'percona' else 'mysql-server') }}"
+    pin_version: "{{ mysql_version }}"
+    pin_repo_marker: "{{ 'mariadb.org' if mysql_vendor == 'mariadb' else ('percona.com' if mysql_vendor == 'percona' else 'mysql.com') }}"
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_install_software | default(true)
+
+- name: Install MySQL/MariaDB/Percona (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: "{{ item }}"
+    state: present
+    update_cache: no
+  loop:
+    - "{{ ('mariadb-server=' if mysql_vendor == 'mariadb' else ('percona-server-server=' if mysql_vendor == 'percona' else 'mysql-server=')) + vendor_package_version }}"
+    - "{{ ('mariadb-client=' if mysql_vendor == 'mariadb' else ('percona-server-client=' if mysql_vendor == 'percona' else 'mysql-client=')) + vendor_package_version }}"
+  when:
+    - ansible_os_family == "Debian"
+    - mysql_install_software | default(true)
+  retries: 3
+  delay: 10
+  register: mysql_install_result
+  until: mysql_install_result is succeeded
+  ignore_errors: yes
+
+- name: Install MySQL/MariaDB/Percona (RHEL/CentOS/Rocky)
+  become: yes
+  yum:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - "{{ 'mariadb-server' if mysql_vendor == 'mariadb' else ('percona-server-server' if mysql_vendor == 'percona' else 'mysql-server') }}"
+    - "{{ 'mariadb' if mysql_vendor == 'mariadb' else ('percona-server' if mysql_vendor == 'percona' else 'mysql') }}"
+  when:
+    - ansible_os_family == "RedHat"
+    - mysql_install_software | default(true)
+  ignore_errors: yes
+
+- name: Install MySQL/MariaDB/Percona (SUSE)
+  become: yes
+  zypper:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+  when:
+    - ansible_os_family == "Suse"
+    - mysql_install_software | default(true)
+  ignore_errors: yes
+
+# ============================================
+# CREATE DATA AND LOG DIRECTORIES
+# ============================================
+- name: Check disk space before creating data directory
+  become: yes
+  shell: df -h {{ mysql_data_directory | dirname }} | tail -1 | awk '{print $5}' | sed 's/%//'
+  register: disk_usage
+  changed_when: false
+  failed_when: false
+
+- name: Fail if disk is too full
+  fail:
+    msg: "Disk is {{ disk_usage.stdout | default('unknown') }}% full. MySQL requires at least 10% free space. Please free up disk space before provisioning."
+  when: disk_usage.stdout | default('0') | int > 95
+
+- name: Create MySQL data directory
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+    recurse: yes
+
+- name: Ensure MySQL data directory has correct permissions
+  become: yes
+  shell: |
+    chown -R mysql:mysql {{ mysql_data_directory }}
+    chmod 755 {{ mysql_data_directory }}
+    # Ensure innodb_redo directory exists and is writable (MySQL 8.0+ uses #innodb_redo)
+    mkdir -p {{ mysql_data_directory }}/#innodb_redo
+    chown -R mysql:mysql {{ mysql_data_directory }}/#innodb_redo
+    chmod 755 {{ mysql_data_directory }}/#innodb_redo
+    # Also ensure old-style redo log directory exists for compatibility
+    mkdir -p {{ mysql_data_directory }}/ib_logfile0.dir
+    chown -R mysql:mysql {{ mysql_data_directory }}/ib_logfile0.dir
+    chmod 755 {{ mysql_data_directory }}/ib_logfile0.dir
+    # Clean up any corrupted redo log files
+    rm -f {{ mysql_data_directory }}/#innodb_redo/*.tmp 2>/dev/null || true
+    rm -f {{ mysql_data_directory }}/#innodb_redo/*.lock 2>/dev/null || true
+  ignore_errors: yes
+
+- name: Create MySQL log directory
+  become: yes
+  file:
+    path: "{{ mysql_log_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+
+- name: Create MySQL socket directory
+  become: yes
+  file:
+    path: "/var/run/mysqld"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+
+# ============================================
+# CONFIGURE MYSQL
+# ============================================
+- name: Size InnoDB buffer pool from free RAM
+  ansible.builtin.include_tasks: buffer_pool.yml
+
+- name: Deploy MySQL configuration
+  become: yes
+  template:
+    src: my.cnf.j2
+    dest: "/etc/mysql/my.cnf"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart MySQL
+  when: ansible_os_family == "Debian"
+
+- name: Deploy MySQL configuration (RHEL/CentOS)
+  become: yes
+  template:
+    src: my.cnf.j2
+    dest: "/etc/my.cnf"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart MySQL
+  when: ansible_os_family == "RedHat"
+
+- name: Deploy MySQL configuration (SUSE)
+  become: yes
+  template:
+    src: my.cnf.j2
+    dest: "/etc/my.cnf"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart MySQL
+  when: ansible_os_family == "Suse"
+
+# ============================================
+# INITIALIZE MYSQL (if data directory is empty)
+# ============================================
+- name: Check if MySQL data directory exists and has data
+  become: yes
+  stat:
+    path: "{{ mysql_data_directory }}"
+  register: mysql_data_dir_exists
+
+- name: Check if MySQL data directory has initialized data
+  become: yes
+  stat:
+    path: "{{ mysql_data_directory }}/mysql"
+  register: mysql_data_exists
+  when: mysql_data_dir_exists.stat.exists | default(false) | bool
+
+- name: Set safe flag for MySQL data directory initialized (avoids NoneType in conditionals)
+  set_fact:
+    mysql_data_initialized: "{{ (mysql_data_exists is defined and mysql_data_exists.stat is defined and mysql_data_exists.stat.exists) | default(false) | bool }}"
+
+- name: Ensure MySQL data directory exists
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+  when: not (mysql_data_dir_exists.stat.exists | default(false) | bool)
+
+- name: Ensure MySQL log directory exists
+  become: yes
+  file:
+    path: "{{ mysql_log_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+
+- name: Initialize MySQL data directory (MySQL/Percona)
+  become: yes
+  command: "mysqld --initialize-insecure --datadir={{ mysql_data_directory }} --user=mysql"
+  args:
+    creates: "{{ mysql_data_directory }}/mysql"
+  when: 
+    - not mysql_data_initialized | bool
+    - (mysql_vendor | default('mysql')) != "mariadb"
+  register: mysql_init_result
+  failed_when: false
+  changed_when: mysql_init_result.rc == 0
+
+- name: Initialize MariaDB data directory
+  become: yes
+  command: "mysql_install_db --datadir={{ mysql_data_directory }} --user=mysql"
+  args:
+    creates: "{{ mysql_data_directory }}/mysql"
+  when: 
+    - not mysql_data_initialized | bool
+    - (mysql_vendor | default('mysql')) == "mariadb"
+  register: mariadb_init_result
+  failed_when: false
+  changed_when: mariadb_init_result.rc == 0
+
+- name: Ensure MySQL data directory ownership
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+    recurse: yes
+
+
+# ============================================
+# START MYSQL SERVICE
+# ============================================
+- name: Determine MySQL service name
+  set_fact:
+    mysql_service_name: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+
+- name: Ensure InnoDB redo log directory is ready before starting MySQL
+  become: yes
+  shell: |
+    # Stop MySQL if running
+    systemctl stop {{ mysql_service_name }} || true
+    sleep 2
+    
+    # Ensure #innodb_redo directory exists with correct permissions
+    mkdir -p {{ mysql_data_directory }}/#innodb_redo
+    chown -R mysql:mysql {{ mysql_data_directory }}/#innodb_redo
+    chmod 755 {{ mysql_data_directory }}/#innodb_redo
+    
+    # Clean up any corrupted or locked files
+    rm -f {{ mysql_data_directory }}/#innodb_redo/*.tmp 2>/dev/null || true
+    rm -f {{ mysql_data_directory }}/#innodb_redo/*.lock 2>/dev/null || true
+    rm -f {{ mysql_data_directory }}/#innodb_redo/ib_redo* 2>/dev/null || true
+    
+    # Verify write permissions as mysql user
+    sudo -u mysql touch {{ mysql_data_directory }}/#innodb_redo/.test_write 2>/dev/null && rm -f {{ mysql_data_directory }}/#innodb_redo/.test_write || echo "WARNING: Cannot write to #innodb_redo directory"
+    
+    # Check disk space
+    echo "Disk space for data directory:"
+    df -h {{ mysql_data_directory }} | tail -1
+  register: innodb_redo_prep
+  failed_when: false
+  changed_when: innodb_redo_prep.rc == 0
+
+- name: Stop MySQL service if running (to apply new config)
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: stopped
+  ignore_errors: yes
+
+- name: Check MySQL configuration syntax (Debian)
+  become: yes
+  shell: "mysqld --defaults-file=/etc/mysql/my.cnf --validate-config"
+  register: mysql_config_check
+  failed_when: false
+  changed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Check MySQL configuration syntax (RHEL/SUSE)
+  become: yes
+  shell: "mysqld --defaults-file=/etc/my.cnf --validate-config"
+  register: mysql_config_check
+  failed_when: false
+  changed_when: false
+  when: ansible_os_family in ["RedHat", "Suse"]
+
+- name: Display MySQL configuration check result
+  debug:
+    msg: "MySQL config validation: {{ 'PASSED' if mysql_config_check.rc | default(1) == 0 else 'FAILED - ' + (mysql_config_check.stderr | default('Unknown error') | join(' ')) }}"
+  when: mysql_config_check is defined and mysql_config_check.rc is defined
+
+- name: Enable and start MySQL service
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: mysql_start_result
+  async: 180
+  poll: 5
+  ignore_errors: yes
+
+- name: Wait a moment for service to stabilize
+  wait_for:
+    timeout: 5
+  when: mysql_start_result.failed | default(false)
+
+- name: Check if MySQL service started successfully
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+  register: mysql_service_check
+  failed_when: false
+  changed_when: false
+
+- name: Set safe service state (avoids NoneType when status is missing)
+  set_fact:
+    mysql_service_active_state: "{{ (mysql_service_check.status | default({})).ActiveState | default('inactive') }}"
+
+- name: Get MySQL service journal logs if service failed
+  become: yes
+  command: journalctl -u {{ mysql_service_name }} -n 100 --no-pager
+  register: mysql_journal_logs
+  failed_when: false
+  changed_when: false
+  when: mysql_service_active_state not in ['active', 'activating']
+
+- name: Get MySQL error log if service failed
+  become: yes
+  shell: |
+    if [ -f {{ mysql_log_directory }}/error.log ]; then
+      tail -100 {{ mysql_log_directory }}/error.log
+    elif [ -f /var/log/mysql/error.log ]; then
+      tail -100 /var/log/mysql/error.log
+    elif [ -f /var/log/mysqld.log ]; then
+      tail -100 /var/log/mysqld.log
+    else
+      echo "Error log not found"
+    fi
+  register: mysql_error_log_details
+  failed_when: false
+  changed_when: false
+  when: mysql_service_active_state not in ['active', 'activating']
+
+- name: Check disk space
+  become: yes
+  shell: df -h {{ mysql_data_directory | dirname }} | tail -1
+  register: disk_space_check
+  failed_when: false
+  changed_when: false
+  when: mysql_service_active_state not in ['active', 'activating']
+
+- name: Display error information
+  debug:
+    msg: |
+      ============================================
+      MySQL Service Failed to Start
+      ============================================
+      Host: {{ inventory_hostname }}
+      Service: {{ mysql_service_name }}
+      Status: {{ mysql_service_active_state }}
+      SubState: {{ (mysql_service_check.status | default({})).SubState | default('unknown') }}
+      StatusText: {{ (mysql_service_check.status | default({})).StatusText | default('N/A') }}
+      
+      {% if disk_space_check is defined and disk_space_check.stdout %}
+      Disk Space: {{ disk_space_check.stdout }}
+      {% endif %}
+      
+      {% if mysql_journal_logs is defined and mysql_journal_logs.stdout %}
+      Systemd Journal (last 100 lines):
+      {{ mysql_journal_logs.stdout }}
+      {% endif %}
+      
+      {% if mysql_error_log_details is defined and mysql_error_log_details.stdout %}
+      MySQL Error Log (last 100 lines):
+      {{ mysql_error_log_details.stdout }}
+      {% endif %}
+  when: mysql_service_active_state not in ['active', 'activating']
+
+- name: Fail with detailed error message if MySQL service did not start
+  fail:
+    msg: |
+      MySQL service failed to start on {{ inventory_hostname }}.
+      
+      Service Status: {{ mysql_service_active_state }}
+      SubState: {{ (mysql_service_check.status | default({})).SubState | default('unknown') }}
+      StatusText: {{ (mysql_service_check.status | default({})).StatusText | default('N/A') }}
+      
+      {% if disk_space_check is defined and disk_space_check.stdout %}
+      Disk Space: {{ disk_space_check.stdout }}
+      {% endif %}
+      
+      {% if mysql_journal_logs is defined and mysql_journal_logs.stdout %}
+      Systemd Journal (last 50 lines):
+      {{ mysql_journal_logs.stdout_lines[-50:] | join('\n') }}
+      {% endif %}
+      
+      {% if mysql_error_log_details is defined and mysql_error_log_details.stdout %}
+      MySQL Error Log (last 50 lines):
+      {{ mysql_error_log_details.stdout_lines[-50:] | join('\n') }}
+      {% endif %}
+      
+      Troubleshooting:
+      1. Check disk space: df -h
+      2. Check MySQL error log: tail -100 {{ mysql_log_directory }}/error.log
+      3. Check systemd logs: journalctl -u {{ mysql_service_name }} -n 100
+      4. Check MySQL config: mysqld --defaults-file=/etc/mysql/my.cnf --validate-config
+      5. Check MySQL process: ps aux | grep mysqld
+  when: mysql_service_active_state not in ['active', 'activating']
+
+- name: Wait for MySQL service to start (check PID file)
+  become: yes
+  wait_for:
+    path: /var/run/mysqld/mysqld.pid
+    state: present
+    delay: 5
+    timeout: 60
+  ignore_errors: yes
+  when: mysql_service_active_state == 'active'
+
+- name: Check MySQL service status
+  become: yes
+  command: "systemctl status {{ mysql_service_name }} --no-pager -l"
+  register: mysql_service_status
+  failed_when: false
+  changed_when: false
+
+- name: Display MySQL service status
+  debug:
+    msg: "{{ mysql_service_status.stdout_lines | default([]) }}"
+  when: mysql_service_status is defined
+
+- name: Check MySQL error log for issues
+  become: yes
+  command: "tail -50 {{ mysql_log_directory }}/error.log"
+  register: mysql_error_log
+  failed_when: false
+  changed_when: false
+  when: mysql_log_directory is defined
+
+- name: Display MySQL error log
+  debug:
+    msg: "{{ mysql_error_log.stdout_lines | default([]) }}"
+  when: mysql_error_log is defined
+
+- name: Wait for MySQL to be ready (check port)
+  become: yes
+  wait_for:
+    port: "{{ mysql_port }}"
+    host: "{{ mysql_bind_address | default('127.0.0.1') }}"
+    delay: 5
+    timeout: 120
+
+# ============================================
+# SECURE MYSQL INSTALLATION
+# ============================================
+- name: Set MySQL root password
+  become: yes
+  shell: |
+    mysql -u root <<EOF
+    ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password }}';
+    DELETE FROM mysql.user WHERE User='' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
+    DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
+    DROP DATABASE IF EXISTS test;
+    DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
+    FLUSH PRIVILEGES;
+    EOF
+  no_log: true
+  register: mysql_root_password_set_result
+  failed_when: mysql_root_password_set_result.rc != 0
+  when: not mysql_data_initialized | bool
+
+- name: Show MySQL root password set error details
+  debug:
+    msg: |
+      Error setting MySQL root password:
+      Return code: {{ mysql_root_password_set_result.rc | default('unknown') }}
+      STDERR: {{ mysql_root_password_set_result.stderr | default('No stderr output') | regex_replace('.*password.*', '***') | regex_replace('.*Password.*', '***') }}
+      STDOUT: {{ mysql_root_password_set_result.stdout | default('No stdout output') | regex_replace('.*password.*', '***') | regex_replace('.*Password.*', '***') }}
+  no_log: true
+  when:
+    - not mysql_data_initialized | bool
+    - mysql_root_password_set_result.rc is defined
+    - mysql_root_password_set_result.rc != 0
+
+- name: Ensure root user uses mysql_native_password (for existing installations)
+  become: yes
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' <<EOF
+    ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password }}';
+    FLUSH PRIVILEGES;
+    EOF
+  no_log: true
+  register: mysql_root_native_password_result
+  when: mysql_data_initialized | bool
+  ignore_errors: yes
+
+- name: Show MySQL root native password error details
+  debug:
+    msg: |
+      Error setting root to mysql_native_password:
+      Return code: {{ mysql_root_native_password_result.rc | default('unknown') }}
+      STDERR: {{ mysql_root_native_password_result.stderr | default('No stderr output') }}
+      STDOUT: {{ mysql_root_native_password_result.stdout | default('No stdout output') }}
+  no_log: true
+  when:
+    - mysql_data_initialized | bool
+    - mysql_root_native_password_result.rc is defined
+    - mysql_root_native_password_result.rc != 0
+
+- name: Create backup user for XtraBackup
+  become: yes
+  shell: |
+    mysql -u root -p'{{ mysql_root_password }}' <<EOF
+    DROP USER IF EXISTS 'backup'@'localhost';
+    CREATE USER 'backup'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password }}';
+    GRANT BACKUP_ADMIN, PROCESS, RELOAD, LOCK TABLES, REPLICATION CLIENT ON *.* TO 'backup'@'localhost';
+    GRANT SELECT ON performance_schema.log_status TO 'backup'@'localhost';
+    GRANT SELECT ON performance_schema.keyring_component_status TO 'backup'@'localhost';
+    GRANT SELECT ON performance_schema.replication_group_members TO 'backup'@'localhost';
+    FLUSH PRIVILEGES;
+    EOF
+  no_log: true
+  register: mysql_backup_user_result
+  ignore_errors: yes
+
+- name: Show MySQL backup user creation error details
+  debug:
+    msg: |
+      Error creating backup user:
+      Return code: {{ mysql_backup_user_result.rc | default('unknown') }}
+      STDERR: {{ mysql_backup_user_result.stderr | default('No stderr output') }}
+      STDOUT: {{ mysql_backup_user_result.stdout | default('No stdout output') }}
+  no_log: true
+  when:
+    - mysql_backup_user_result.rc is defined
+    - mysql_backup_user_result.rc != 0
+
+- name: Set backend server IPs (for granting monitoring/advisor/management users; avoids unauthenticated connection attempts)
+  set_fact:
+    mysql_backend_server_ips_list: >-
+      {{ (mysql_backend_server_ips | default([]) | length > 0)
+         | ternary(mysql_backend_server_ips | default([]),
+                   ([mysql_monitoring_backend_ip] if (mysql_monitoring_backend_ip is defined and mysql_monitoring_backend_ip | default('') | string | length > 0) else [])) }}
+    mysql_monitoring_backend_ip_value: "{{ (mysql_backend_server_ips_list | default([]))[0] if (mysql_backend_server_ips_list | default([]) | length > 0) else (mysql_monitoring_backend_ip | default('')) }}"
+
+- name: Create monitoring user for each backend server IP
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "DROP USER IF EXISTS 'monitoring'@'{{ item }}';
+    CREATE USER 'monitoring'@'{{ item }}'
+    IDENTIFIED WITH mysql_native_password BY '{{ mysql_monitoring_password }}';
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.*
+    TO 'monitoring'@'{{ item }}';
+    GRANT SELECT ON performance_schema.*
+    TO 'monitoring'@'{{ item }}';"
+  no_log: true
+  register: mysql_monitoring_backend_ips_results
+  failed_when: false
+  changed_when: mysql_monitoring_backend_ips_results.rc == 0
+  loop: "{{ mysql_backend_server_ips_list }}"
+  loop_control:
+    label: "{{ item }}"
+  when: mysql_monitoring_password is defined
+
+- name: Create monitoring user with hostname
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'monitoring'@'{{ ansible_hostname }}';
+    CREATE USER 'monitoring'@'{{ ansible_hostname }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_monitoring_password }}';
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'{{ ansible_hostname }}';
+    GRANT SELECT ON performance_schema.* TO 'monitoring'@'{{ ansible_hostname }}';
+    EOF
+  no_log: true
+  register: mysql_monitoring_hostname_result
+  failed_when: false
+  changed_when: mysql_monitoring_hostname_result.rc == 0
+  when:
+    - mysql_monitoring_password is defined
+    - ansible_hostname is defined
+    - ansible_hostname != inventory_hostname
+
+- name: Create monitoring user with FQDN
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'monitoring'@'{{ ansible_fqdn }}';
+    CREATE USER 'monitoring'@'{{ ansible_fqdn }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_monitoring_password }}';
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'{{ ansible_fqdn }}';
+    GRANT SELECT ON performance_schema.* TO 'monitoring'@'{{ ansible_fqdn }}';
+    EOF
+  no_log: true
+  register: mysql_monitoring_fqdn_result
+  failed_when: false
+  changed_when: mysql_monitoring_fqdn_result.rc == 0
+  when:
+    - mysql_monitoring_password is defined
+    - ansible_fqdn is defined
+    - ansible_fqdn != ansible_hostname
+    - ansible_fqdn != inventory_hostname
+
+- name: Create monitoring user with wildcard
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "DROP USER IF EXISTS 'monitoring'@'%';
+    CREATE USER 'monitoring'@'%'
+    IDENTIFIED WITH mysql_native_password BY '{{ mysql_monitoring_password }}';
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.*
+    TO 'monitoring'@'%';
+    GRANT SELECT ON performance_schema.*
+    TO 'monitoring'@'%';
+    FLUSH PRIVILEGES;"
+  no_log: true
+  register: mysql_monitoring_user_result
+  failed_when: false
+  changed_when: mysql_monitoring_user_result.rc == 0
+  when: mysql_monitoring_password is defined
+
+- name: Create advisor user for each backend server IP
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "DROP USER IF EXISTS 'advisor'@'{{ item }}';
+    CREATE USER 'advisor'@'{{ item }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_advisor_password }}';
+    GRANT SELECT ON *.* TO 'advisor'@'{{ item }}';
+    GRANT SELECT ON performance_schema.* TO 'advisor'@'{{ item }}';
+    GRANT SELECT ON information_schema.* TO 'advisor'@'{{ item }}';
+    GRANT SHOW VIEW ON *.* TO 'advisor'@'{{ item }}';"
+  no_log: true
+  register: mysql_advisor_backend_ips_results
+  failed_when: false
+  changed_when: mysql_advisor_backend_ips_results.rc == 0
+  loop: "{{ mysql_backend_server_ips_list }}"
+  loop_control:
+    label: "{{ item }}"
+  when: mysql_advisor_password is defined
+
+- name: Create advisor user with hostname
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'advisor'@'{{ ansible_hostname }}';
+    CREATE USER 'advisor'@'{{ ansible_hostname }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_advisor_password }}';
+    GRANT SELECT ON *.* TO 'advisor'@'{{ ansible_hostname }}';
+    GRANT SELECT ON performance_schema.* TO 'advisor'@'{{ ansible_hostname }}';
+    GRANT SELECT ON information_schema.* TO 'advisor'@'{{ ansible_hostname }}';
+    GRANT SHOW VIEW ON *.* TO 'advisor'@'{{ ansible_hostname }}';
+    EOF
+  no_log: true
+  register: mysql_advisor_hostname_result
+  failed_when: false
+  changed_when: mysql_advisor_hostname_result.rc == 0
+  when:
+    - mysql_advisor_password is defined
+    - ansible_hostname is defined
+    - ansible_hostname != inventory_hostname
+
+- name: Create advisor user with FQDN
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'advisor'@'{{ ansible_fqdn }}';
+    CREATE USER 'advisor'@'{{ ansible_fqdn }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_advisor_password }}';
+    GRANT SELECT ON *.* TO 'advisor'@'{{ ansible_fqdn }}';
+    GRANT SELECT ON performance_schema.* TO 'advisor'@'{{ ansible_fqdn }}';
+    GRANT SELECT ON information_schema.* TO 'advisor'@'{{ ansible_fqdn }}';
+    GRANT SHOW VIEW ON *.* TO 'advisor'@'{{ ansible_fqdn }}';
+    EOF
+  no_log: true
+  register: mysql_advisor_fqdn_result
+  failed_when: false
+  changed_when: mysql_advisor_fqdn_result.rc == 0
+  when:
+    - mysql_advisor_password is defined
+    - ansible_fqdn is defined
+    - ansible_fqdn != ansible_hostname
+    - ansible_fqdn != inventory_hostname
+
+- name: Create advisor user with wildcard
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'advisor'@'%';
+    CREATE USER 'advisor'@'%' IDENTIFIED WITH mysql_native_password BY '{{ mysql_advisor_password }}';
+    GRANT SELECT ON *.* TO 'advisor'@'%';
+    GRANT SELECT ON performance_schema.* TO 'advisor'@'%';
+    GRANT SELECT ON information_schema.* TO 'advisor'@'%';
+    GRANT SHOW VIEW ON *.* TO 'advisor'@'%';
+    FLUSH PRIVILEGES;
+    EOF
+  no_log: true
+  register: mysql_advisor_user_result
+  failed_when: false
+  changed_when: mysql_advisor_user_result.rc == 0
+  when: mysql_advisor_password is defined
+
+- name: Create management user for each backend server IP
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "DROP USER IF EXISTS 'management'@'{{ item }}';
+    CREATE USER 'management'@'{{ item }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_management_password }}';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, LOCK TABLES, EXECUTE, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON *.* TO 'management'@'{{ item }}';
+    GRANT CREATE USER, RELOAD, PROCESS, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'management'@'{{ item }}';
+    GRANT SELECT ON mysql.* TO 'management'@'{{ item }}';
+    GRANT SELECT, DELETE ON performance_schema.* TO 'management'@'{{ item }}';
+    GRANT BACKUP_ADMIN, RELOAD, LOCK TABLES ON *.* TO 'management'@'{{ item }}';"
+  no_log: true
+  register: mysql_management_backend_ips_results
+  failed_when: false
+  changed_when: mysql_management_backend_ips_results.rc == 0
+  loop: "{{ mysql_backend_server_ips_list }}"
+  loop_control:
+    label: "{{ item }}"
+  when: mysql_management_password is defined
+
+- name: Create management user with hostname
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'management'@'{{ ansible_hostname }}';
+    CREATE USER 'management'@'{{ ansible_hostname }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_management_password }}';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, LOCK TABLES, EXECUTE, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON *.* TO 'management'@'{{ ansible_hostname }}';
+    GRANT CREATE USER, RELOAD, PROCESS, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'management'@'{{ ansible_hostname }}';
+    GRANT SELECT ON mysql.* TO 'management'@'{{ ansible_hostname }}';
+    GRANT SELECT, DELETE ON performance_schema.* TO 'management'@'{{ ansible_hostname }}';
+    GRANT BACKUP_ADMIN, RELOAD, LOCK TABLES ON *.* TO 'management'@'{{ ansible_hostname }}';
+    EOF
+  no_log: true
+  register: mysql_management_hostname_result
+  failed_when: false
+  changed_when: mysql_management_hostname_result.rc == 0
+  when:
+    - mysql_management_password is defined
+    - ansible_hostname is defined
+    - ansible_hostname != inventory_hostname
+
+- name: Create management user with FQDN
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'management'@'{{ ansible_fqdn }}';
+    CREATE USER 'management'@'{{ ansible_fqdn }}' IDENTIFIED WITH mysql_native_password BY '{{ mysql_management_password }}';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, LOCK TABLES, EXECUTE, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON *.* TO 'management'@'{{ ansible_fqdn }}';
+    GRANT CREATE USER, RELOAD, PROCESS, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'management'@'{{ ansible_fqdn }}';
+    GRANT SELECT ON mysql.* TO 'management'@'{{ ansible_fqdn }}';
+    GRANT SELECT, DELETE ON performance_schema.* TO 'management'@'{{ ansible_fqdn }}';
+    GRANT BACKUP_ADMIN, RELOAD, LOCK TABLES ON *.* TO 'management'@'{{ ansible_fqdn }}';
+    EOF
+  no_log: true
+  register: mysql_management_fqdn_result
+  failed_when: false
+  changed_when: mysql_management_fqdn_result.rc == 0
+  when:
+    - mysql_management_password is defined
+    - ansible_fqdn is defined
+    - ansible_fqdn != ansible_hostname
+    - ansible_fqdn != inventory_hostname
+
+- name: Create management user with wildcard
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -u root <<EOF
+    DROP USER IF EXISTS 'management'@'%';
+    CREATE USER 'management'@'%' IDENTIFIED WITH mysql_native_password BY '{{ mysql_management_password }}';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, LOCK TABLES, EXECUTE, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON *.* TO 'management'@'%';
+    GRANT CREATE USER, RELOAD, PROCESS, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'management'@'%';
+    GRANT SELECT ON mysql.* TO 'management'@'%';
+    GRANT SELECT, DELETE ON performance_schema.* TO 'management'@'%';
+    GRANT BACKUP_ADMIN, RELOAD, LOCK TABLES ON *.* TO 'management'@'%';
+    FLUSH PRIVILEGES;
+    EOF
+  no_log: true
+  register: mysql_management_user_result
+  failed_when: false
+  changed_when: mysql_management_user_result.rc == 0
+  when: mysql_management_password is defined
+
+- name: Show MySQL monitoring user creation summary
+  debug:
+    msg: |
+      ============================================
+      Monitoring user creation summary
+      ============================================
+      Backend IPs ({{ mysql_backend_server_ips_list | join(', ') }}): {{ (mysql_monitoring_backend_ips_results.results | default([]) | selectattr('rc', 'equalto', 0) | list | length) }} succeeded, {{ (mysql_monitoring_backend_ips_results.results | default([]) | rejectattr('rc', 'equalto', 0) | list | length) }} failed
+      Hostname user: {{ 'SUCCEEDED' if (mysql_monitoring_hostname_result.rc | default(1)) == 0 else 'SKIPPED/FAILED' }} (rc={{ mysql_monitoring_hostname_result.rc | default('N/A') }})
+      FQDN user: {{ 'SUCCEEDED' if (mysql_monitoring_fqdn_result.rc | default(1)) == 0 else 'SKIPPED/FAILED' }} (rc={{ mysql_monitoring_fqdn_result.rc | default('N/A') }})
+      Wildcard user: {{ 'SUCCEEDED' if (mysql_monitoring_user_result.rc | default(1)) == 0 else 'FAILED' }} (rc={{ mysql_monitoring_user_result.rc | default('N/A') }})
+  when:
+    - mysql_monitoring_password is defined
+    - mysql_monitoring_user_result is defined
+
+- name: Warn when one of the monitoring user creations failed
+  debug:
+    msg: |
+      One of the monitoring user creations failed (backend IP(s) or wildcard). If the other succeeded, provisioning continues.
+      Backend IPs: {{ mysql_monitoring_backend_ips_results.results | default([]) | map(attribute='rc') | list }}
+      Wildcard (%): rc={{ mysql_monitoring_user_result.rc | default('N/A') }}
+      To create manually: mysql -u root -p -e "CREATE USER IF NOT EXISTS 'monitoring'@'%' IDENTIFIED WITH mysql_native_password BY 'YOUR_PASSWORD'; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'%'; GRANT SELECT ON performance_schema.* TO 'monitoring'@'%'; FLUSH PRIVILEGES;"
+  when:
+    - mysql_monitoring_password is defined
+    - ( (mysql_monitoring_backend_ips_results.results | default([]) | selectattr('rc', 'equalto', 0) | list | length) < (mysql_monitoring_backend_ips_results.results | default([]) | length) ) or (mysql_monitoring_user_result.rc | default(0) != 0)
+
+- name: Warn when both critical monitoring users failed (provisioning continues; create user manually for monitoring)
+  debug:
+    msg: |
+      WARNING: Both monitoring users (backend IPs and wildcard) could not be created. Provisioning will continue.
+      Create the user manually for monitoring to work:
+        ssh to the node, then:
+        mysql -u root -p -e "CREATE USER IF NOT EXISTS 'monitoring'@'%' IDENTIFIED WITH mysql_native_password BY 'YOUR_PASSWORD'; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'%'; GRANT SELECT ON performance_schema.* TO 'monitoring'@'%'; FLUSH PRIVILEGES;"
+      Backend IPs ({{ mysql_backend_server_ips_list | join(', ') }}): {{ mysql_monitoring_backend_ips_results.results | default([]) | map(attribute='rc') | list }}
+      Wildcard rc={{ mysql_monitoring_user_result.rc | default('N/A') }}
+  when:
+    - mysql_monitoring_password is defined
+    - (mysql_monitoring_backend_ips_results.results | default([]) | selectattr('rc', 'equalto', 0) | list | length == 0) and (mysql_monitoring_user_result.rc | default(1) != 0)
+
+# ============================================
+# CONFIGURE REPLICATION USER (PRIMARY ONLY)
+# ============================================
+- name: Create replication user on primary
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "DROP USER IF EXISTS '{{ mysql_replication_user }}'@'%';
+    CREATE USER '{{ mysql_replication_user }}'@'%'
+    IDENTIFIED WITH mysql_native_password BY '{{ mysql_replication_password }}';
+    GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_replication_user }}'@'%';
+    FLUSH PRIVILEGES;"
+  no_log: true
+  register: mysql_replication_user_result
+  failed_when: false
+  changed_when: mysql_replication_user_result.rc == 0
+  when:
+    - (mysql_role | default('primary')) == "primary"
+    - mysql_data_initialized | default(false) | bool
+
+- name: Show MySQL replication user creation error details
+  debug:
+    msg: |
+      Error creating replication user (primary, existing data):
+      rc={{ mysql_replication_user_result.rc | default('unknown') }}
+      stderr={{ (mysql_replication_user_result.stderr_lines | default([]))[-5:] | join(' ') }}
+  when:
+    - (mysql_role | default('primary')) == "primary"
+    - mysql_data_initialized | default(false) | bool
+    - mysql_replication_user_result.rc | default(0) != 0
+
+- name: Create replication user on primary (first time setup)
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "DROP USER IF EXISTS '{{ mysql_replication_user }}'@'%';
+    CREATE USER '{{ mysql_replication_user }}'@'%'
+    IDENTIFIED WITH mysql_native_password BY '{{ mysql_replication_password }}';
+    GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_replication_user }}'@'%';
+    FLUSH PRIVILEGES;"
+  no_log: true
+  register: mysql_replication_user_first_setup_result
+  failed_when: false
+  changed_when: mysql_replication_user_first_setup_result.rc == 0
+  when:
+    - (mysql_role | default('primary')) == "primary"
+    - not mysql_data_initialized | bool
+
+- name: Show MySQL replication user first setup error details
+  debug:
+    msg: |
+      Error creating replication user (first time setup):
+      rc={{ mysql_replication_user_first_setup_result.rc | default('unknown') }}
+      stderr={{ (mysql_replication_user_first_setup_result.stderr_lines | default([]))[-5:] | join(' ') }}
+  when:
+    - (mysql_role | default('primary')) == "primary"
+    - not mysql_data_initialized | bool
+    - mysql_replication_user_first_setup_result.rc | default(0) != 0
+
+- name: Warn when replication user creation failed on primary (replicas will not be able to connect)
+  debug:
+    msg: |
+      WARNING: Replication user creation failed on primary. Replicas will not be able to connect.
+      Create manually: mysql -u root -p -e "CREATE USER IF NOT EXISTS '{{ mysql_replication_user }}'@'%' IDENTIFIED WITH mysql_native_password BY 'YOUR_REPL_PASSWORD'; GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_replication_user }}'@'%'; FLUSH PRIVILEGES;"
+  when:
+    - (mysql_role | default('primary')) == "primary"
+    - (mysql_data_initialized | default(false) | bool and (mysql_replication_user_result.rc | default(1) != 0)) or (not (mysql_data_initialized | default(false) | bool) and (mysql_replication_user_first_setup_result.rc | default(1) != 0))
+
+# ============================================
+# CONFIGURE REPLICA NODE
+# ============================================
+- name: Stop replication on replica (if exists)
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e "STOP SLAVE; RESET SLAVE ALL;"
+  no_log: true
+  register: mysql_stop_replica_result
+  failed_when: false
+  changed_when: mysql_stop_replica_result.rc == 0
+  when: (mysql_role | default('primary')) == "replica"
+
+- name: Show MySQL stop replica error details
+  debug:
+    msg: "Stop replica: rc={{ mysql_stop_replica_result.rc | default('N/A') }} stderr={{ (mysql_stop_replica_result.stderr_lines | default([]))[-3:] | join(' ') }}"
+  when:
+    - (mysql_role | default('primary')) == "replica"
+    - mysql_stop_replica_result.rc | default(0) != 0
+
+- name: Configure replica to replicate from primary
+  become: yes
+  shell: |
+    set -euo pipefail
+    mysql_cmd() {
+      if mysql -u root -e "SELECT 1" >/dev/null 2>&1; then
+        mysql -u root "$@"
+      elif MYSQL_PWD='{{ mysql_root_password }}' mysql -u root -e "SELECT 1" >/dev/null 2>&1; then
+        MYSQL_PWD='{{ mysql_root_password }}' mysql -u root "$@"
+      else
+        MYSQL_PWD='{{ mysql_root_password }}' mysql -u root -h127.0.0.1 "$@"
+      fi
+    }
+    {% if (mysql_vendor | default('mysql')) == 'mariadb' %}
+    STATUS=$(MYSQL_PWD='{{ mysql_root_password }}' mysql -N -u root -h{{ mysql_primary_host }} -P{{ mysql_primary_port }} -e "SHOW MASTER STATUS" 2>/dev/null || true)
+    FILE=$(printf '%s' "$STATUS" | awk '{print $1}')
+    POS=$(printf '%s' "$STATUS" | awk '{print $2}')
+    if [ -n "${FILE:-}" ] && [ -n "${POS:-}" ]; then
+      mysql_cmd -e "STOP SLAVE; RESET SLAVE ALL; CHANGE MASTER TO MASTER_HOST='{{ mysql_primary_host }}', MASTER_PORT={{ mysql_primary_port }}, MASTER_USER='{{ mysql_replication_user }}', MASTER_PASSWORD='{{ mysql_replication_password }}', MASTER_LOG_FILE='${FILE}', MASTER_LOG_POS=${POS}; START SLAVE;"
+    else
+      mysql_cmd -e "STOP SLAVE; RESET SLAVE ALL; CHANGE MASTER TO MASTER_HOST='{{ mysql_primary_host }}', MASTER_PORT={{ mysql_primary_port }}, MASTER_USER='{{ mysql_replication_user }}', MASTER_PASSWORD='{{ mysql_replication_password }}', MASTER_USE_GTID=slave_pos; START SLAVE;"
+    fi
+    {% else %}
+    mysql_cmd -e "STOP SLAVE; RESET SLAVE ALL; CHANGE MASTER TO MASTER_HOST='{{ mysql_primary_host }}', MASTER_PORT={{ mysql_primary_port }}, MASTER_USER='{{ mysql_replication_user }}', MASTER_PASSWORD='{{ mysql_replication_password }}', MASTER_AUTO_POSITION=1; START SLAVE;"
+    {% endif %}
+  no_log: true
+  register: mysql_configure_replica_result
+  failed_when: false
+  changed_when: mysql_configure_replica_result.rc == 0
+  when:
+    - (mysql_role | default('primary')) == "replica"
+    - (mysql_primary_host | default('')) != ""
+
+- name: Show MySQL configure replica error details
+  debug:
+    msg: |
+      Error configuring replica (replica may not be in sync with primary):
+      rc={{ mysql_configure_replica_result.rc | default('unknown') }}
+      stderr={{ (mysql_configure_replica_result.stderr_lines | default([]))[-5:] | join(' ') }}
+      Check: primary {{ mysql_primary_host }}:{{ mysql_primary_port }} reachable, replication user exists on primary, firewall, and run on replica: CHANGE MASTER TO MASTER_HOST='...', MASTER_USER='...', MASTER_PASSWORD='...', MASTER_AUTO_POSITION=1; START SLAVE;
+  when:
+    - (mysql_role | default('primary')) == "replica"
+    - (mysql_primary_host | default('')) != ""
+    - mysql_configure_replica_result.rc | default(0) != 0
+
+- name: Wait for replica to connect
+  become: yes
+  shell: |
+    for i in {1..30}; do
+      STATUS=$(mysql -u root -p'{{ mysql_root_password }}' -e "SHOW SLAVE STATUS\G" | grep -i "Slave_IO_Running\|Slave_SQL_Running" | head -2)
+      if echo "$STATUS" | grep -q "Yes"; then
+        echo "Replica connected"
+        exit 0
+      fi
+      sleep 2
+    done
+    echo "Replica connection timeout"
+    exit 1
+  no_log: true
+  register: replica_connection
+  changed_when: false
+  ignore_errors: yes
+  when: (mysql_role | default('primary')) == "replica"
+
+- name: Show MySQL replica connection error details
+  debug:
+    msg: |
+      Error waiting for replica connection:
+      Return code: {{ replica_connection.rc | default('unknown') }}
+      STDERR: {{ replica_connection.stderr | default('No stderr output') }}
+      STDOUT: {{ replica_connection.stdout | default('No stdout output') }}
+  no_log: true
+  when:
+    - (mysql_role | default('primary')) == "replica"
+    - replica_connection.rc is defined
+    - replica_connection.rc != 0
+
+- name: Display replication status
+  debug:
+    msg: |
+      MySQL Replication Setup:
+        Role: {{ mysql_role }}
+        {% if mysql_role == "primary" %}
+        Status: Primary node ready for replication
+        {% else %}
+        Status: Replica node replicating from {{ mysql_primary_host }}:{{ mysql_primary_port }}
+        {% endif %}
+        Replication User: {{ mysql_replication_user }}
+
+# ============================================
+# INSTALL PROMETHEUS EXPORTERS
+# ============================================
+- name: Include prometheus_exporters role for node_exporter only
+  block:
+    - name: Install node_exporter (best-effort)
+      include_role:
+        name: prometheus_exporters
+      vars:
+        prometheus_exporter_install_node: true
+        prometheus_exporter_install_postgres: false
+        postgres_exporter_enabled: false
+  rescue:
+    - name: Warn when Prometheus exporters fail
+      debug:
+        msg: "Prometheus exporters skipped (download/install failed). MySQL itself is unaffected."
+
+# ============================================
+# INSTALL MYSQL EXPORTER (ALL NODES: PRIMARY AND REPLICA)
+# ============================================
+# Note: MySQL exporter is installed on ALL nodes (both primary and replica)
+# to enable monitoring of all MySQL instances in the replication setup
+
+# Create exporter user for mysqld_exporter
+- name: Create exporter user for mysqld_exporter
+  become: yes
+  shell: >-
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    && mysql -u root -e
+    "CREATE USER IF NOT EXISTS 'exporter'@'localhost'
+    IDENTIFIED WITH mysql_native_password BY '{{ mysql_exporter_password | default('exporter_password') }}';
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'localhost';
+    FLUSH PRIVILEGES;"
+  no_log: true
+  register: mysql_exporter_user_result
+  failed_when: false
+  changed_when: mysql_exporter_user_result.rc == 0
+  when: (mysql_role | default('primary') | length) > 0
+
+- name: Display MySQL exporter user creation result
+  debug:
+    msg: "MySQL exporter user creation {{ 'succeeded' if (mysql_exporter_user_result.rc | default(1)) == 0 else 'failed/skipped' }} (rc={{ mysql_exporter_user_result.rc | default('N/A') }})"
+  when: mysql_exporter_user_result is defined
+  when: (mysql_role | default('primary') | length) > 0
+
+- name: Show MySQL exporter user creation error details
+  debug:
+    msg: |
+      Error creating exporter user: rc={{ mysql_exporter_user_result.rc | default('unknown') }}
+      stderr={{ (mysql_exporter_user_result.stderr_lines | default([]))[-5:] | join(' ') }}
+      Create manually: mysql -u root -p -e "CREATE USER IF NOT EXISTS 'exporter'@'localhost' IDENTIFIED WITH mysql_native_password BY 'YOUR_PASSWORD'; GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'exporter'@'localhost'; FLUSH PRIVILEGES;"
+  when:
+    - (mysql_role | default('primary') | length) > 0
+    - mysql_exporter_user_result.rc | default(0) != 0
+
+# Determine MySQL exporter architecture
+- name: Determine MySQL exporter architecture
+  set_fact:
+    mysql_exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+
+- name: Set MySQL exporter version and paths
+  set_fact:
+    mysql_exporter_version: "0.15.1"
+    mysql_exporter_port: "{{ mysql_exporter_port | default(9104) }}"
+    mysql_exporter_binary_path: /usr/local/bin/mysqld_exporter
+    mysql_exporter_download_url: "https://github.com/prometheus/mysqld_exporter/releases/download/v0.15.1/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}.tar.gz"
+    mysql_exporter_archive_path: "/tmp/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}.tar.gz"
+    mysql_exporter_extract_path: "/tmp/mysqld_exporter-0.15.1"
+
+- name: Create MySQL exporter extract directory
+  become: yes
+  file:
+    path: "{{ mysql_exporter_extract_path }}"
+    state: directory
+    mode: "0755"
+
+- name: Download MySQL exporter
+  become: yes
+  get_url:
+    url: "{{ mysql_exporter_download_url }}"
+    dest: "{{ mysql_exporter_archive_path }}"
+    mode: "0644"
+
+- name: Extract MySQL exporter
+  become: yes
+  unarchive:
+    src: "{{ mysql_exporter_archive_path }}"
+    dest: "{{ mysql_exporter_extract_path }}"
+    remote_src: yes
+    creates: "{{ mysql_exporter_extract_path }}/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}/mysqld_exporter"
+
+- name: Install MySQL exporter binary
+  become: yes
+  copy:
+    src: "{{ mysql_exporter_extract_path }}/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}/mysqld_exporter"
+    dest: "{{ mysql_exporter_binary_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    remote_src: yes
+
+- name: Create prometheus home directory
+  become: yes
+  file:
+    path: /var/lib/prometheus
+    state: directory
+    owner: prometheus
+    group: prometheus
+    mode: "0755"
+
+- name: Create .my.cnf for prometheus user
+  become: yes
+  copy:
+    dest: /var/lib/prometheus/.my.cnf
+    owner: prometheus
+    group: prometheus
+    mode: "0600"
+    content: |
+      [client]
+      user=exporter
+      password={{ mysql_exporter_password | default('exporter_password') }}
+      host=127.0.0.1
+      port={{ mysql_port | default(3306) }}
+  no_log: true
+  register: mysql_exporter_config_result
+
+- name: Show MySQL exporter config error details
+  debug:
+    msg: "Error creating MySQL exporter config: {{ mysql_exporter_config_result.msg | default(mysql_exporter_config_result.stderr | default('No error message available')) }}"
+  no_log: true
+  when:
+    - mysql_exporter_config_result.failed is defined
+    - mysql_exporter_config_result.failed | default(false)
+
+- name: Ensure mysql_exporter_port is set (never use 0; default 9104)
+  set_fact:
+    mysql_exporter_port_effective: "{{ (raw_port | int) if (raw_port | int) > 0 else 9104 }}"
+  vars:
+    raw_port: "{{ mysql_exporter_port | default(9104) }}"
+
+- name: Ensure prometheus user exists for mysqld_exporter
+  become: yes
+  user:
+    name: prometheus
+    system: yes
+    shell: /usr/sbin/nologin
+    create_home: no
+
+- name: Create MySQL exporter systemd unit
+  become: yes
+  copy:
+    dest: /etc/systemd/system/mysqld_exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Prometheus MySQL Exporter
+      Wants=network-online.target {{ ('mariadb' if mysql_vendor | default('mysql') == 'mariadb' else 'mysql') }}.service
+      After=network-online.target {{ ('mariadb' if mysql_vendor | default('mysql') == 'mariadb' else 'mysql') }}.service
+
+      [Service]
+      User=prometheus
+      Group=prometheus
+      Type=simple
+      WorkingDirectory=/var/lib/prometheus
+      ExecStart={{ mysql_exporter_binary_path }} --web.listen-address=:{{ mysql_exporter_port_effective }}
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart mysqld_exporter
+
+- name: Reload systemd daemon
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Ensure MySQL exporter service is enabled and started
+  become: yes
+  systemd:
+    name: mysqld_exporter
+    enabled: yes
+    state: started
+
+# ============================================
+# INSTALL PERCONA XTRABACKUP (FOR BACKUPS)
+# ============================================
+- name: Include install_xtrabackup role
+  include_role:
+    name: install_xtrabackup
+

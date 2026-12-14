@@ -1,0 +1,18 @@
+---
+# Handlers for PostgreSQL pgedge role
+
+- name: restart postgresql
+  become: yes
+  become_user: pgedge
+  shell: |
+    export PATH="{{ pgedge_home }}/pgedge:$PATH"
+    {{ pgedge_home }}/pgedge/pgedge restart pg{{ postgresql_version }}
+
+- name: reload postgresql
+  become: yes
+  become_user: pgedge
+  shell: |
+    export PATH="{{ pgedge_home }}/pgedge:$PATH"
+    {{ pgedge_home }}/pgedge/pgedge reload pg{{ postgresql_version }}
+
+

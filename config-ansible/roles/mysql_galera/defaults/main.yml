@@ -1,0 +1,81 @@
+---
+# MySQL Replication Role Defaults
+
+# MySQL/MariaDB/Percona Configuration
+# For Galera cluster: use mariadb or percona (both supported)
+mysql_version: "8.0"
+mysql_vendor: "mariadb"  # mariadb | percona (Galera); mysql for non-Galera
+mysql_port: 3306
+mysql_data_directory: "/var/lib/mysql"
+mysql_log_directory: "/var/log/mysql"
+mysql_socket: "/var/run/mysqld/mysqld.sock"
+
+# Database Credentials
+mysql_root_password: "root"
+mysql_replication_user: "replicator"
+mysql_replication_password: "{{ mysql_root_password }}"
+mysql_exporter_password: "exporter_password"  # Password for mysqld_exporter user
+
+# Replication Configuration
+mysql_server_id: 1
+mysql_binlog_format: "ROW"
+mysql_log_bin: "/var/log/mysql/mysql-bin"
+mysql_relay_log: "/var/log/mysql/mysql-relay-bin"
+mysql_read_only: false
+
+# Primary/Replica Configuration
+mysql_role: "primary"  # primary or replica
+mysql_primary_host: ""
+mysql_primary_port: 3306
+
+# Performance Tuning
+# "1G" means calculate from free RAM on the node. Set any other value to keep it.
+mysql_innodb_buffer_pool_size: "1G"
+mysql_max_connections: 200
+mysql_query_cache_size: "0"  # Disabled in MySQL 8.0+
+
+# Binary Logging (required for replication)
+mysql_expire_logs_days: 7
+mysql_max_binlog_size: "100M"
+mysql_gtid_enabled: false  # Enable GTID for MySQL < 8.0 (MySQL 8.0+ has GTID enabled by default)
+
+# Network Configuration
+mysql_bind_address: "0.0.0.0"
+
+# Character Set
+mysql_character_set_server: "utf8mb4"
+mysql_collation_server: "utf8mb4_unicode_ci"
+
+# Installation Options
+mysql_use_vendor_repos: true
+mysql_install_software: true
+force_clean_install: false
+# Percona XtraDB Cluster: APT version pin (e.g. 1:8.0.44-35-1.noble for Ubuntu 24.04). Empty = install latest from repo.
+percona_version: "1:8.0.44-35-1.noble"
+
+# SSH Configuration
+ssh_config: {}
+
+# Service name (automatically determined based on vendor)
+mysql_service_name: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+
+# Galera Cluster User Configuration
+mysql_sst_user: "sst_user"
+mysql_sst_password: "{{ mysql_root_password }}"
+mysql_clustercheck_user: "clustercheck"
+mysql_clustercheck_password: "{{ mysql_root_password }}"
+
+# Galera wait timeouts (seconds) – increase if SST is slow (e.g. large data)
+galera_bootstrap_listen_timeout: 180   # Phase 3: wait for MySQL to listen on bootstrap (e.g. MariaDB 11 slow start)
+galera_controller_wait_bootstrap_timeout: 0    # Phase 4: wait from controller for bootstrap:3306. 0=skip (avoids SSH to localhost when run from control-plane/Mac). Set 90 to enable.
+galera_join_wait_timeout: 300     # wait for bootstrap + join node to listen / SST (5min; SST can be slow on first join)
+galera_verification_wait_timeout: 45   # wait in Phase 5 before verification (default 45s)
+
+# Timezone Configuration
+mysql_timezone: "UTC"
+
+# MariaDB Repository Configuration
+# Galera Cluster Configuration
+mysql_galera_cluster: false
+mysql_galera_cluster_name: "galera_cluster"
+mysql_galera_nodes: []

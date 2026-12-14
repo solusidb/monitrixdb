@@ -1,0 +1,111 @@
+---
+# Elasticsearch self-managed (single-node or multi-node seed hosts)
+
+- name: Announce Elasticsearch
+  debug:
+    msg: |
+      Elasticsearch {{ elasticsearch_version }}
+      cluster={{ elasticsearch_cluster_name }} http={{ elasticsearch_http_port }}
+      seeds={{ elasticsearch_seed_hosts }} masters={{ elasticsearch_initial_master_nodes }}
+
+- name: Install node_exporter
+  include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: false
+  when: prometheus_exporter_install_node | default(true) | bool
+
+- name: Detect Debian
+  stat:
+    path: /etc/debian_version
+  register: _es_debian
+
+- name: Fail if not Debian/Ubuntu
+  fail:
+    msg: "elasticsearch role currently supports Debian/Ubuntu only"
+  when: not (_es_debian.stat.exists | default(false))
+
+- name: Install curl/gnupg/apt-transport
+  become: yes
+  apt:
+    name: [curl, gnupg, apt-transport-https]
+    state: present
+    update_cache: yes
+
+- name: Add Elastic GPG key
+  become: yes
+  ansible.builtin.apt_key:
+    url: https://artifacts.elastic.co/GPG-KEY-elasticsearch
+    keyring: /usr/share/keyrings/elasticsearch-keyring.gpg
+    state: present
+
+- name: Add Elastic {{ elasticsearch_major }}.x apt repo
+  become: yes
+  copy:
+    dest: /etc/apt/sources.list.d/elastic-{{ elasticsearch_major }}.x.list
+    content: |
+      deb [signed-by=/usr/share/keyrings/elasticsearch-keyring.gpg] https://artifacts.elastic.co/packages/{{ elasticsearch_major }}.x/apt stable main
+    mode: "0644"
+
+- name: Install elasticsearch package
+  become: yes
+  apt:
+    name: elasticsearch
+    state: present
+    update_cache: yes
+
+- name: Ensure data/log dirs
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: elasticsearch
+    group: elasticsearch
+    mode: "0755"
+  loop:
+    - "{{ elasticsearch_data_dir }}"
+    - "{{ elasticsearch_log_dir }}"
+    - /etc/elasticsearch/jvm.options.d
+
+- name: Deploy elasticsearch.yml
+  become: yes
+  template:
+    src: elasticsearch.yml.j2
+    dest: /etc/elasticsearch/elasticsearch.yml
+    owner: root
+    group: elasticsearch
+    mode: "0660"
+  notify: restart elasticsearch
+
+- name: Deploy heap options
+  become: yes
+  template:
+    src: heap.options.j2
+    dest: /etc/elasticsearch/jvm.options.d/heap.options
+    owner: root
+    group: elasticsearch
+    mode: "0660"
+  notify: restart elasticsearch
+
+- name: Enable and start elasticsearch
+  become: yes
+  systemd:
+    name: elasticsearch
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+- name: Wait for HTTP
+  uri:
+    url: "http://127.0.0.1:{{ elasticsearch_http_port }}"
+    status_code: [200, 401]
+  register: _es_ready
+  retries: 30
+  delay: 5
+  until: _es_ready.status is defined
+
+- name: Install elasticsearch_exporter
+  include_tasks: elasticsearch_exporter.yml
+  when: elasticsearch_exporter_install | default(true) | bool
+  ignore_errors: yes

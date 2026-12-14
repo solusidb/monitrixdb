@@ -1,0 +1,54 @@
+---
+# Install the TimescaleDB package that matches the selected line and PostgreSQL major.
+
+- name: TimescaleDB packages are installed on Debian and Ubuntu
+  fail:
+    msg: "TimescaleDB installation supports Debian and Ubuntu."
+  when: ansible_os_family != "Debian"
+
+- name: Ensure tools needed for the Timescale repository
+  become: yes
+  apt:
+    name:
+      - curl
+      - gnupg
+      - apt-transport-https
+    state: present
+
+- name: Install the TimescaleDB repository key
+  become: yes
+  shell: |
+    install -d -m 0755 /usr/share/keyrings
+    curl -fsSL https://packagecloud.io/timescale/timescaledb/gpgkey | gpg --dearmor -o /usr/share/keyrings/timescaledb-archive-keyring.gpg
+  args:
+    creates: /usr/share/keyrings/timescaledb-archive-keyring.gpg
+
+- name: Add the TimescaleDB apt source
+  become: yes
+  copy:
+    dest: /etc/apt/sources.list.d/timescaledb.list
+    mode: "0644"
+    content: |
+      deb [signed-by=/usr/share/keyrings/timescaledb-archive-keyring.gpg] https://packagecloud.io/timescale/timescaledb/{{ 'ubuntu' if ansible_distribution == 'Ubuntu' else 'debian' }}/ {{ ansible_distribution_release }} main
+  register: timescale_repo
+
+- name: Refresh apt after adding the TimescaleDB source
+  become: yes
+  apt:
+    update_cache: yes
+  when: timescale_repo.changed
+
+- name: Resolve the selected TimescaleDB package version
+  include_tasks: ../../vendor_version/tasks/resolve.yml
+  vars:
+    pin_package: "timescaledb-2-postgresql-{{ postgresql_version }}"
+    pin_version: "{{ timescaledb_version }}"
+    pin_repo_marker: packagecloud.io
+  when: (timescaledb_version | default('') | string | length) > 0
+
+- name: Install the selected TimescaleDB package
+  become: yes
+  apt:
+    name: "timescaledb-2-postgresql-{{ postgresql_version }}{% if (timescaledb_version | default('') | string | length) > 0 %}={{ vendor_package_version }}{% endif %}"
+    state: present
+    update_cache: yes

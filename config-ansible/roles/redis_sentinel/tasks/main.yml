@@ -1,0 +1,215 @@
+---
+# Redis Sentinel Setup for High Availability
+
+- name: Ensure /opt/tmp exists and is writable
+  become: yes
+  file:
+    path: /opt/tmp
+    state: directory
+    mode: '1777'
+    owner: root
+    group: root
+  failed_when: false
+
+- name: Display Redis Sentinel configuration
+  debug:
+    msg: |
+      Setting up Redis Sentinel:
+        Master Name: {{ redis_sentinel_master_name | default('mymaster') }}
+        Quorum: {{ redis_sentinel_quorum | default(2) }}
+        Sentinel Port: {{ redis_sentinel_port | default(26379) }}
+        Master Host: {{ redis_master_host }}
+        Master Port: {{ redis_master_port | default(6379) }}
+
+- name: Normalize Redis port (Ansible-side)
+  set_fact:
+    redis_port_effective: >-
+      {% set p = (redis_port | default(6379)) | int %}
+      {{ p if (p >= 1024 and p <= 65535) else 6379 }}
+
+# Install Redis first so exporter download failures cannot leave package defaults.
+- name: Include Redis common tasks
+  include_role:
+    name: redis_common
+
+# Deploy Redis configuration (for master/replica)
+- name: Deploy Redis configuration
+  become: yes
+  template:
+    src: "../redis_common/templates/redis.conf.j2"
+    dest: "{{ redis_conf_dir | default('/etc/redis') }}/redis.conf"
+    owner: redis
+    group: redis
+    mode: '0640'
+  notify: Restart Redis
+  when: redis_role != 'sentinel'
+
+# Create Sentinel configuration
+- name: Deploy Sentinel configuration
+  become: yes
+  template:
+    src: sentinel.conf.j2
+    dest: "{{ redis_conf_dir | default('/etc/redis') }}/sentinel.conf"
+    owner: redis
+    group: redis
+    mode: '0640'
+  notify: Restart Redis Sentinel
+
+# Create Sentinel systemd service
+- name: Create Redis Sentinel systemd service
+  become: yes
+  copy:
+    dest: /etc/systemd/system/redis-sentinel.service
+    content: |
+      [Unit]
+      Description=Redis Sentinel
+      After=network.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=redis
+      Group=redis
+      ExecStart=/usr/bin/redis-server {{ redis_conf_dir | default('/etc/redis') }}/sentinel.conf --sentinel
+      ExecStop=/bin/kill -s TERM $MAINPID
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+    mode: '0644'
+  notify: Reload systemd
+
+# Create systemd override for Redis
+- name: Create systemd override directory
+  become: yes
+  file:
+    path: /etc/systemd/system/redis-server.service.d
+    state: directory
+    mode: '0755'
+  when: redis_role != 'sentinel'
+
+- name: Create systemd override for Redis
+  become: yes
+  copy:
+    dest: /etc/systemd/system/redis-server.service.d/override.conf
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/redis-server {{ redis_conf_dir | default('/etc/redis') }}/redis.conf
+      ReadWriteDirectories=-{{ redis_data_dir | default('/var/lib/redis') }}
+      ReadWriteDirectories=-{{ redis_log_dir | default('/var/log/redis') }}
+    mode: '0644'
+  notify: Reload systemd
+  when: redis_role != 'sentinel'
+
+# Flush handlers
+- name: Flush handlers
+  meta: flush_handlers
+
+# Start Redis server (master/replica only)
+- name: Enable and start Redis service
+  become: yes
+  systemd:
+    name: redis-server
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  when: redis_role != 'sentinel'
+
+# Start Sentinel
+- name: Enable and start Redis Sentinel service
+  become: yes
+  systemd:
+    name: redis-sentinel
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+# Wait for Redis to be ready (localhost; bind may be 0.0.0.0)
+- name: Wait for Redis to be ready
+  become: yes
+  wait_for:
+    port: "{{ redis_port_effective | default(6379) | int }}"
+    host: 127.0.0.1
+    delay: 2
+    timeout: 60
+  when: redis_role != 'sentinel'
+
+# Wait for Sentinel to be ready
+- name: Wait for Sentinel to be ready
+  become: yes
+  wait_for:
+    port: "{{ redis_sentinel_port | default(26379) }}"
+    host: 127.0.0.1
+    delay: 2
+    timeout: 60
+
+# Verify Redis is running
+- name: Check Redis server status
+  become: yes
+  shell: |
+    redis-cli -p 6379 {% if redis_password is defined and redis_password != '' %}-a {{ redis_password }}{% endif %} PING
+  register: redis_ping
+  changed_when: false
+  failed_when: "'PONG' not in redis_ping.stdout"
+  when: redis_role != 'sentinel'
+
+# Verify Sentinel is running
+- name: Check Sentinel status
+  become: yes
+  shell: |
+    redis-cli -p {{ redis_sentinel_port | default(26379) }} {% if redis_password is defined and redis_password != '' %}-a {{ redis_password }}{% endif %} PING
+  register: sentinel_ping
+  changed_when: false
+  failed_when: "'PONG' not in sentinel_ping.stdout"
+
+# Get Sentinel info
+- name: Get Sentinel master info
+  become: yes
+  shell: |
+    redis-cli -p {{ redis_sentinel_port | default(26379) }} {% if redis_password is defined and redis_password != '' %}-a {{ redis_password }}{% endif %} SENTINEL master {{ redis_sentinel_master_name | default('mymaster') }}
+  register: sentinel_master_info
+  changed_when: false
+  ignore_errors: yes
+
+- name: Display Sentinel status
+  debug:
+    msg: |
+      Sentinel is running on port {{ redis_sentinel_port | default(26379) }}
+      Master name: {{ redis_sentinel_master_name | default('mymaster') }}
+
+# Exporters after Redis/Sentinel are healthy — never block setup
+- name: Install Prometheus exporters
+  block:
+    - name: Include prometheus_exporters role
+      include_role:
+        name: prometheus_exporters
+      vars:
+        prometheus_exporter_install_node: true
+        prometheus_exporter_install_redis: false
+        prometheus_exporter_install_postgres: false
+        prometheus_exporter_install_method: "auto"
+        node_exporter_port: 9100
+        node_exporter_version: "1.8.2"
+  rescue:
+    - name: Warn when Prometheus exporters fail
+      debug:
+        msg: "Prometheus exporters skipped (download/install failed). Redis itself is unaffected."
+
+- name: Start Redis Exporter
+  become: yes
+  systemd:
+    name: redis_exporter
+    state: started
+    enabled: yes
+  ignore_errors: yes
+
+- name: Redis Sentinel setup completed
+  debug:
+    msg: |
+      Redis Sentinel setup completed!
+      - Redis Port: {{ redis_port | default(6379) }}
+      - Sentinel Port: {{ redis_sentinel_port | default(26379) }}
+      - Master Name: {{ redis_sentinel_master_name | default('mymaster') }}
+      - Quorum: {{ redis_sentinel_quorum | default(2) }}

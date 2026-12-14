@@ -1,0 +1,30 @@
+# MongoDB configuration - Replica Set member
+# Managed by Ansible - dbOne mongodb_replicaset role
+
+storage:
+  dbPath: {{ mongodb_data_dir }}
+{% if (mongodb_wiredtiger_cache_size_gb | default(0) | float) > 0 %}
+  wiredTiger:
+    engineConfig:
+      cacheSizeGB: {{ mongodb_wiredtiger_cache_size_gb }}
+{% endif %}
+
+systemLog:
+  destination: file
+  logAppend: true
+  path: {{ mongodb_log_path }}
+
+net:
+  port: {{ mongodb_port }}
+  bindIp: "{{ mongodb_bind_ip }}"
+
+replication:
+  replSetName: {{ mongodb_repl_set_name }}
+
+processManagement:
+  timeZoneInfo: /usr/share/zoneinfo
+
+{% if mongodb_keyfile_path %}
+security:
+  keyFile: {{ mongodb_keyfile_path }}
+{% endif %}

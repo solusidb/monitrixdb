@@ -1,0 +1,53 @@
+---
+# PostgreSQL version: user choice, independent of OS (when postgresql_prefer_pgdg is true)
+# Supported: 12, 13, 14, 15, 16, 17 (PGDG or install from source)
+postgresql_version: "16"
+
+# Use PGDG repo first so version is independent of OS. Set to false to use only OS packages (version = OS default).
+postgresql_prefer_pgdg: true
+
+# Default credentials (overridden by control-plane extra vars during provisioning/repair)
+postgres_password: "postgres"
+replication_password: "{{ postgres_password }}"
+
+# Pin PostgreSQL package version so apt upgrade does not upgrade DB (recommended for production)
+postgresql_pin_version: true
+
+# "calculate" means size from free RAM on the node (about 20% safe RAM, max 8GB).
+# Set an explicit value such as 512MB or 2GB to keep it.
+postgresql_shared_buffers: "calculate"
+postgresql_effective_cache_size: "1GB"
+postgresql_maintenance_work_mem: "64MB"
+
+# Patroni health check: retries and delay (total wait = retries * delay seconds; default 120*8 = 16 min)
+patroni_health_check_retries: 120
+patroni_health_check_delay: 8
+
+# Wait for etcd cluster to be reachable before starting Patroni (seconds; increase if etcd is slow to form)
+# For 3+ nodes, higher initial_delay gives all etcd processes time to start and join before we poll
+etcd_health_check_timeout: 360
+etcd_health_check_initial_delay: 45
+
+# Set to true to skip etcd health check and proceed (you must ensure etcd is healthy before Patroni starts)
+patroni_skip_etcd_health_check: false
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

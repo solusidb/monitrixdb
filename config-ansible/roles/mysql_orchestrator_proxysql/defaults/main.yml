@@ -1,0 +1,10 @@
+---
+mysql_port: 3306
+mysql_root_password: "changeme"
+mysql_orchestrator_user: orchestrator
+mysql_orchestrator_password: "{{ mysql_root_password }}"
+mysql_orchestrator_sqlite: /var/lib/orchestrator/orchestrator.db
+mysql_orchestrator_auto_failover: true
+mysql_orchestrator_seed_host: ""
+prometheus_exporter_install_node: true
+prometheus_exporter_install_mysqld: true

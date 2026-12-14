@@ -1,0 +1,233 @@
+# ============================================================================
+# Dependencies & virtualenvs
+# ============================================================================
+node_modules/
+.venv/
+venv/
+venv_linux/
+control-plane/venv/
+control-plane/venv_linux/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+
+# ============================================================================
+# Environment / secrets — never commit
+# ============================================================================
+.env
+.env.local
+.env*.local
+.env.docker
+!.env.docker.example
+control-plane/.env
+control-plane/var/
+frontend/.env.local
+
+# Demo lab SSH private keys
+docker/ssh/id_rsa
+docker/ssh/id_rsa.pub
+docker/ssh/id_ed25519
+docker/ssh/id_ed25519.pub
+docker/ssh/config
+docker/ssh/*
+!docker/ssh/.gitkeep
+
+# ============================================================================
+# IDE / Cursor / editor
+# ============================================================================
+.vscode/
+.idea/
+.cursor/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Cursor / agent artifacts (never push)
+canvases/
+.cursor/
+**/agent-transcripts/
+**/AgentStores/
+**/*.canvas.tsx
+**/*.canvas.ts
+
+# ============================================================================
+# Build outputs
+# ============================================================================
+.next/
+dist/
+build/
+out/
+tsconfig.tsbuildinfo
+
+# ============================================================================
+# Logs
+# ============================================================================
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+control-plane/logs/
+
+# ============================================================================
+# Database / local runtime
+# ============================================================================
+*.db
+*.sqlite
+*.sqlite3
+backups/
+monitoring/prometheus/data/
+# Ignore downloaded Prometheus binary at repo root only (not config dirs)
+/prometheus
+/promtool
+
+# ============================================================================
+# Ansible / Terraform local state
+# ============================================================================
+*.retry
+.ansible/
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# ============================================================================
+# Celery / coverage / pytest
+# ============================================================================
+celerybeat-schedule
+celerybeat.pid
+.coverage
+htmlcov/
+.pytest_cache/
+
+# ============================================================================
+# Temporary / scratch / lab dumps
+# ============================================================================
+*.tmp
+*.temp
+*.bak
+*.backup
+.tmp_*/
+.tmp_*
+.lab-launch/
+lab_*/
+lab_*
+*_lab_*
+*broken*
+
+# Host/temp files (IP as filename or dir)
+/10.*
+/172.*
+/192.168.*
+
+# ============================================================================
+# Testing / diagnostic / one-off scripts (do not push)
+# ============================================================================
+**/test_*.sh
+**/test_*.py
+**/*_test.sh
+**/fix_*.sh
+**/fix_*.py
+**/diagnose_*.sh
+**/quick_fix_*.sh
+**/bootstrap_lab_*.sh
+**/lab_*.sh
+**/lab_*.command
+**/lab_*.json
+**/lab_*.txt
+**/lab_*.out
+scripts/fix_*.sh
+scripts/diagnose_*.sh
+scripts/test_*.sh
+scripts/quick_fix_*.sh
+scripts/bootstrap_lab_*.sh
+scripts/lab_*.sh
+scripts/lab_*.command
+scripts/get-pip.py
+scripts/get-pip.py~
+control-plane/test_endpoints.sh
+control-plane/test_features.py
+frontend/fix-*.sh
+frontend/fix_*.sh
+config-ansible/playbooks/test_*.yml
+config-ansible/playbooks/tasks/test_*.yml
+
+# Local helper scripts that are operator-machine specific
+view_backend_logs.sh
+view_frontend_logs.sh
+restart_prometheus.sh
+start_prometheus.sh
+start-prometheus.sh
+verify-prometheus-setup.sh
+run_ch_lab.command
+
+# ============================================================================
+# scripts/ — publish only deploy + setup + vault bootstrap
+# ============================================================================
+scripts/**
+!scripts/deploy-docker-rsync.sh
+!scripts/vault_bootstrap.sh
+!scripts/install-requirements.sh
+!scripts/install-requirements-server.sh
+!scripts/install_prometheus_vault.sh
+!scripts/setup-database-server.sh
+
+# ============================================================================
+scripts/**
+!scripts/deploy-docker-rsync.sh
+!scripts/vault_bootstrap.sh
+!scripts/install-requirements.sh
+!scripts/install-requirements-server.sh
+!scripts/install_prometheus_vault.sh
+!scripts/setup-database-server.sh
+
+# ============================================================================
+# Markdown docs — keep only root README.md in git
+# ============================================================================
+*.md
+!README.md
+!SECURITY.md
+!LICENSE
+!NOTICE
+
+# Large binary / local packages
+*.pkg
+*.dmg
+*.iso
+config-ansible/**/fix_*.yml
+
+# Local snapshots / helper scripts with env-specific secrets
+backups/
+control-plane/check_and_start.sh
+control-plane/test_with_data.sh
+
+# Private lab (demo nodes / wipe tooling) — keep local, never publish
+
+# control-plane one-off / local helper scripts (keep product app/ + alembic/)
+control-plane/test_*.py
+control-plane/test_*.sh
+control-plane/tests/
+control-plane/dbaas_cli.py
+control-plane/remove_patroni_targets.py
+control-plane/sync_prom_sd_for_node.py
+control-plane/sync_prometheus_targets.sh
+control-plane/view_logs.sh
+control-plane/home-tmp/
+control-plane/scripts/
+control-plane/app/scripts/add_*.py
+control-plane/app/scripts/create_*.py
+control-plane/app/scripts/flush_*.py
+control-plane/app/scripts/update_*.py
+control-plane/app/scripts/fix_*.py
+!control-plane/app/scripts/__init__.py
+!control-plane/app/scripts/refresh_prom_sd.py
+control-plane/app/services/redis_credentials_README.txt
+
+
+# Local/private notes (keep architecture under assets/)
+docs/

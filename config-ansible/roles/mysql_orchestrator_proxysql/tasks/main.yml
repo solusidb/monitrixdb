@@ -1,0 +1,94 @@
+---
+# MySQL primary-replica with Orchestrator failover + ProxySQL routing.
+# Galera topologies skip Orchestrator/ProxySQL (use mysql_galera role instead).
+
+- name: Determine if Galera cluster (skip orchestrator for Galera)
+  set_fact:
+    is_galera_cluster: "{{ (topology | default('') | lower) in ['galera', 'mysql-galera', 'ha', 'multi-master', 'wsrep'] }}"
+
+- name: Install node / mysqld exporters
+  include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: "{{ prometheus_exporter_install_node | default(true) }}"
+    prometheus_exporter_install_postgres: false
+    prometheus_exporter_install_mysqld: "{{ prometheus_exporter_install_mysqld | default(true) }}"
+  when: not (is_galera_cluster | default(false) | bool)
+
+- name: Ensure Orchestrator data directory
+  become: yes
+  file:
+    path: "{{ mysql_orchestrator_sqlite | default('/var/lib/orchestrator/orchestrator.db') | dirname }}"
+    state: directory
+    mode: "0755"
+  when: not (is_galera_cluster | default(false) | bool)
+
+- name: Install MySQL server packages (best-effort; prefer existing mysql_replication install)
+  become: yes
+  package:
+    name:
+      - "{{ 'mariadb-server' if (mysql_vendor | default('mysql')) == 'mariadb' else 'mysql-server' }}"
+    state: present
+  ignore_errors: yes
+
+- name: Install Orchestrator + ProxySQL packages
+  become: yes
+  package:
+    name:
+      - orchestrator
+      - proxysql
+    state: present
+  when: not (is_galera_cluster | default(false) | bool)
+  ignore_errors: yes
+
+- name: Configure Orchestrator
+  become: yes
+  template:
+    src: orchestrator.conf.json.j2
+    dest: /etc/orchestrator.conf.json
+    mode: "0644"
+  when: not (is_galera_cluster | default(false) | bool)
+  notify: Restart Orchestrator
+
+- name: Configure ProxySQL
+  become: yes
+  template:
+    src: proxysql.cnf.j2
+    dest: /etc/proxysql.cnf
+    mode: "0644"
+  when: not (is_galera_cluster | default(false) | bool)
+  notify: Restart ProxySQL
+
+- name: Enable and start Orchestrator + ProxySQL
+  become: yes
+  service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - orchestrator
+    - proxysql
+  when: not (is_galera_cluster | default(false) | bool)
+  ignore_errors: yes
+
+- name: Enable ProxySQL admin REST API (Prometheus /metrics on :6070)
+  shell: |
+    mysql -h127.0.0.1 -P6032 -uadmin -padmin -e "
+      SET admin-restapi_enabled='true';
+      SET admin-restapi_port='6070';
+      SET admin-prometheus_memory_metrics_enabled='true';
+      LOAD ADMIN VARIABLES TO RUNTIME;
+      SAVE ADMIN VARIABLES TO DISK;
+    "
+  when: not (is_galera_cluster | default(false) | bool)
+  ignore_errors: yes
+  changed_when: false
+
+- name: Discover seed MySQL host in Orchestrator (optional)
+  shell: |
+    curl -sS -X POST "http://127.0.0.1:3000/api/discover/{{ mysql_orchestrator_seed_host }}/{{ mysql_port | default(3306) }}" || true
+  when:
+    - not (is_galera_cluster | default(false) | bool)
+    - (mysql_orchestrator_seed_host | default('')) | length > 0
+  ignore_errors: yes
+  changed_when: false

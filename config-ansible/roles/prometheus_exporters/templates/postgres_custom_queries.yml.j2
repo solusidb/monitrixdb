@@ -1,0 +1,198 @@
+# Top statements by total time (PMM-style QAN metrics via exporter).
+# Cardinality capped with LIMIT; requires pg_stat_statements in shared_preload_libraries.
+# Uses total_exec_time (PG13+); skip deploy on PG12 or wrap behind version gate in role.
+pg_stat_statements_top:
+  query: |
+    SELECT
+      queryid::text AS queryid,
+      LEFT(regexp_replace(query, E'[\\n\\r\\t ]+', ' ', 'g'), 120) AS query,
+      calls::float8 AS calls,
+      total_exec_time AS total_exec_time_ms,
+      mean_exec_time AS mean_exec_time_ms,
+      rows::float8 AS rows,
+      shared_blks_hit::float8 AS shared_blks_hit,
+      shared_blks_read::float8 AS shared_blks_read,
+      temp_blks_read::float8 AS temp_blks_read,
+      temp_blks_written::float8 AS temp_blks_written
+    FROM pg_stat_statements
+    WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+    ORDER BY total_exec_time DESC
+    LIMIT {{ postgres_exporter_pg_stat_statements_limit | default(50) }};
+  metrics:
+    - queryid:
+        usage: "LABEL"
+        description: "pg_stat_statements queryid"
+    - query:
+        usage: "LABEL"
+        description: "Normalized query text (truncated)"
+    - calls:
+        usage: "COUNTER"
+        description: "Number of times executed"
+    - total_exec_time_ms:
+        usage: "COUNTER"
+        description: "Total execution time in milliseconds"
+    - mean_exec_time_ms:
+        usage: "GAUGE"
+        description: "Mean execution time in milliseconds"
+    - rows:
+        usage: "COUNTER"
+        description: "Total rows retrieved or affected"
+    - shared_blks_hit:
+        usage: "COUNTER"
+        description: "Shared blocks cache hits"
+    - shared_blks_read:
+        usage: "COUNTER"
+        description: "Shared blocks read from disk"
+    - temp_blks_read:
+        usage: "COUNTER"
+        description: "Temp blocks read"
+    - temp_blks_written:
+        usage: "COUNTER"
+        description: "Temp blocks written"
+
+pg_database_size_bytes:
+  query: |
+    SELECT
+      datname AS datname,
+      pg_database_size(datname) AS bytes
+    FROM pg_database
+    WHERE datname ~ '{{ postgres_exporter_database_include_regex }}';
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Database name"
+    - bytes:
+        usage: "GAUGE"
+        description: "Size of the database in bytes"
+
+pg_database_table_size_bytes:
+  query: |
+    SELECT
+      current_database() AS datname,
+      nspname AS schemaname,
+      relname AS relname,
+      pg_total_relation_size(c.oid) AS size_bytes
+    FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE relkind IN ('r', 'm')
+      AND nspname NOT IN ('pg_catalog', 'information_schema')
+      AND current_database() ~ '{{ postgres_exporter_database_include_regex }}';
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Database name"
+    - schemaname:
+        usage: "LABEL"
+        description: "Schema name"
+    - relname:
+        usage: "LABEL"
+        description: "Table name"
+    - size_bytes:
+        usage: "GAUGE"
+        description: "Total size of the table (including indexes) in bytes"
+
+pg_settings:
+  query: |
+    SELECT
+      name AS setting,
+      setting AS value,
+      unit,
+      category,
+      short_desc,
+      CASE
+        WHEN unit = '8kB' THEN setting::numeric * 8192
+        WHEN unit = 'kB' THEN setting::numeric * 1024
+        WHEN unit = 'MB' THEN setting::numeric * 1024 * 1024
+        WHEN unit = 'GB' THEN setting::numeric * 1024 * 1024 * 1024
+        WHEN unit = 'TB' THEN setting::numeric * 1024 * 1024 * 1024 * 1024
+        WHEN unit = 'ms' THEN setting::numeric
+        WHEN unit = 's' THEN setting::numeric * 1000
+        WHEN unit = 'min' THEN setting::numeric * 60 * 1000
+        WHEN unit = 'h' THEN setting::numeric * 3600 * 1000
+        WHEN unit = 'd' THEN setting::numeric * 86400 * 1000
+        WHEN vartype = 'bool' THEN
+          CASE WHEN lower(setting) IN ('on', 'true', '1', 'yes') THEN 1 ELSE 0 END
+        WHEN vartype = 'integer' THEN setting::numeric
+        WHEN vartype = 'real' THEN setting::numeric
+        ELSE 0
+      END AS numeric_value
+    FROM pg_settings
+    ORDER BY name;
+  metrics:
+    - setting:
+        usage: "LABEL"
+        description: "PostgreSQL configuration parameter name"
+    - value:
+        usage: "LABEL"
+        description: "Current setting value as string"
+    - unit:
+        usage: "LABEL"
+        description: "Unit of the setting"
+    - category:
+        usage: "LABEL"
+        description: "Setting category"
+    - short_desc:
+        usage: "LABEL"
+        description: "Short description of the setting"
+    - numeric_value:
+        usage: "GAUGE"
+        description: "Numeric value of the setting (normalized to base units)"
+
+pg_settings_core_parameters:
+  query: |
+    WITH setting_lookup AS (
+      SELECT
+        name,
+        setting,
+        unit,
+        vartype,
+        short_desc
+      FROM pg_settings
+      WHERE name IN (
+        'shared_buffers',
+        'effective_cache_size',
+        'work_mem',
+        'maintenance_work_mem',
+        'wal_buffers',
+        'max_connections',
+        'autovacuum',
+        'autovacuum_max_workers',
+        'autovacuum_vacuum_cost_limit',
+        'checkpoint_completion_target',
+        'effective_io_concurrency',
+        'random_page_cost'
+      )
+    )
+    SELECT
+      name AS parameter,
+      unit,
+      short_desc,
+      CASE
+        WHEN name IN ('shared_buffers', 'effective_cache_size', 'work_mem', 'maintenance_work_mem', 'wal_buffers') THEN
+          CASE unit
+            WHEN '8kB' THEN setting::numeric * 8192
+            WHEN 'kB' THEN setting::numeric * 1024
+            WHEN 'MB' THEN setting::numeric * 1024 * 1024
+            WHEN 'GB' THEN setting::numeric * 1024 * 1024 * 1024
+            WHEN 'TB' THEN setting::numeric * 1024 * 1024 * 1024 * 1024
+            ELSE setting::numeric
+          END
+        WHEN name = 'autovacuum' THEN
+          CASE WHEN lower(setting) IN ('on', 'true', '1') THEN 1 ELSE 0 END
+        ELSE setting::numeric
+      END AS metric_value
+    FROM setting_lookup
+    ORDER BY name;
+  metrics:
+    - parameter:
+        usage: "LABEL"
+        description: "PostgreSQL configuration parameter"
+    - unit:
+        usage: "LABEL"
+        description: "Original unit reported by pg_settings"
+    - short_desc:
+        usage: "LABEL"
+        description: "pg_settings description"
+    - metric_value:
+        usage: "GAUGE"
+        description: "Normalized parameter value (bytes for memory settings, numeric value otherwise)"

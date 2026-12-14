@@ -1,0 +1,103 @@
+# ============================================================================
+# DATABASE VERSION CHECK TASKS
+# Include this to validate requested database version
+# ============================================================================
+# Required variables:
+#   - db_type: postgresql, mariadb, mysql, or redis
+#   - db_version: version number (e.g., "17", "11.4", "8.0")
+# ============================================================================
+
+- name: Load version matrix (if not already loaded)
+  include_vars:
+    file: "{{ playbook_dir }}/vars/version_matrix.yml"
+  when: postgresql_versions is not defined or mariadb_versions is not defined
+  ignore_errors: yes
+
+- name: Lookup database version info
+  set_fact:
+    db_version_info: >-
+      {% if db_type == 'postgresql' %}
+      {{ postgresql_versions[db_version | string] | default({}) }}
+      {% elif db_type == 'mariadb' %}
+      {{ mariadb_versions[db_version | string] | default({}) }}
+      {% elif db_type == 'mysql' %}
+      {{ mysql_versions[db_version | string] | default({}) }}
+      {% elif db_type == 'redis' %}
+      {{ redis_versions[db_version | string] | default({}) }}
+      {% else %}
+      {}
+      {% endif %}
+
+- name: Display database version deprecation warning
+  debug:
+    msg: |
+      ⚠️  WARNING: DEPRECATED DATABASE VERSION
+      ════════════════════════════════════════════════════════════════
+      Database: {{ db_type | upper }} {{ db_version }}
+      Status: DEPRECATED
+      EOL Date: {{ db_version_info.eol_date | default('Unknown') }}
+      
+      {{ db_version_info.deprecation_warning | default('This database version is deprecated.') }}
+      
+      Recommended action: Consider upgrading to a newer version.
+      ════════════════════════════════════════════════════════════════
+  when: 
+    - db_version_info is defined
+    - db_version_info | length > 0
+    - db_version_info.status | default('supported') == 'deprecated'
+
+- name: Fail if database version is unsupported
+  fail:
+    msg: |
+      ❌ UNSUPPORTED DATABASE VERSION
+      ════════════════════════════════════════════════════════════════
+      Database: {{ db_type | upper }} {{ db_version }}
+      Status: UNSUPPORTED
+      
+      This database version is no longer supported.
+      
+      Available {{ db_type | upper }} versions:
+      {% if db_type == 'postgresql' %}
+      {% for ver, info in postgresql_versions.items() if info.status != 'unsupported' %}
+        - {{ ver }}: {{ info.notes | default('') }} ({{ info.status }})
+      {% endfor %}
+      {% elif db_type == 'mariadb' %}
+      {% for ver, info in mariadb_versions.items() if info.status != 'unsupported' %}
+        - {{ ver }}: {{ info.notes | default('') }} ({{ info.status }})
+      {% endfor %}
+      {% elif db_type == 'mysql' %}
+      {% for ver, info in mysql_versions.items() if info.status != 'unsupported' %}
+        - {{ ver }}: {{ info.notes | default('') }} ({{ info.status }})
+      {% endfor %}
+      {% elif db_type == 'redis' %}
+      {% for ver, info in redis_versions.items() if info.status != 'unsupported' %}
+        - {{ ver }}: {{ info.notes | default('') }} ({{ info.status }})
+      {% endfor %}
+      {% endif %}
+      ════════════════════════════════════════════════════════════════
+  when: 
+    - db_version_info is defined
+    - db_version_info | length > 0
+    - db_version_info.status | default('supported') == 'unsupported'
+
+- name: Check OS minimum requirements for database
+  debug:
+    msg: |
+      ℹ️  Checking OS requirements for {{ db_type | upper }} {{ db_version }}...
+      Minimum requirements: {{ db_version_info.min_os_requirements | default({}) | to_nice_yaml }}
+  when:
+    - db_version_info is defined
+    - db_version_info.min_os_requirements is defined
+
+- name: Display database version summary
+  debug:
+    msg: |
+      ╔══════════════════════════════════════════════════════════════════╗
+      ║                  DATABASE VERSION VALIDATED                      ║
+      ╠══════════════════════════════════════════════════════════════════╣
+      ║ Database:     {{ db_type | upper }} {{ db_version }}
+      ║ Status:       {{ db_version_info.status | default('supported') | upper }}
+      ║ EOL Date:     {{ db_version_info.eol_date | default('Not specified') }}
+      ║ Notes:        {{ db_version_info.notes | default('No additional notes') }}
+      ╚══════════════════════════════════════════════════════════════════╝
+  when: db_version_info is defined and db_version_info | length > 0

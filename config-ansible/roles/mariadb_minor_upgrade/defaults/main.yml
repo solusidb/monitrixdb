@@ -1,0 +1,6 @@
+---
+# MariaDB minor version upgrade (e.g. 10.6 -> 10.11, 10.11 -> 11.0)
+# Pass target_version (e.g. "10.11", "11.0") when calling the role.
+mariadb_upgrade_target_version: "10.11"
+# Service name: mariadb on MariaDB, mysql on MySQL/Percona
+mariadb_upgrade_service_name: "mariadb"

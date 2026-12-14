@@ -1,0 +1,97 @@
+---
+# Size shared_buffers for standalone, including Docker/cgroup lab limits (~900MiB).
+# "calculate" (default) → ~20% of safe RAM; hard-cap low on small cgroups.
+
+- name: Calculate PostgreSQL shared_buffers from RAM / cgroup
+  become: yes
+  shell: |
+    python3 - <<'PY'
+    from pathlib import Path
+
+    def meminfo_kb(key: str) -> int:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split()
+            if parts and parts[0] == key:
+                return int(parts[1])
+        return 0
+
+    def cgroup_limit_kb() -> int:
+        candidates = [
+            Path("/sys/fs/cgroup/memory.max"),
+            Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        ]
+        for p in candidates:
+            try:
+                raw = p.read_text().strip()
+            except OSError:
+                continue
+            if not raw or raw == "max":
+                continue
+            try:
+                val = int(raw)
+            except ValueError:
+                continue
+            # treat absurdly large as unlimited
+            if val <= 0 or val > (1 << 60):
+                continue
+            return val // 1024
+        return 0
+
+    total_kb = meminfo_kb("MemTotal:")
+    avail_kb = meminfo_kb("MemAvailable:")
+    cg_kb = cgroup_limit_kb()
+    if cg_kb > 0:
+        total_kb = min(total_kb, cg_kb) if total_kb else cg_kb
+        # Available inside a hard cgroup is roughly limit (minus used); be conservative.
+        if avail_kb <= 0 or avail_kb > total_kb:
+            avail_kb = max(total_kb // 2, total_kb - 128 * 1024)
+        else:
+            avail_kb = min(avail_kb, total_kb)
+
+    if avail_kb < 1024:
+        avail_kb = max(total_kb // 2, 64 * 1024)
+
+    total_mb = total_kb / 1024
+    avail_mb = avail_kb / 1024
+    # Leave headroom for OS + postgres backends + exporter on lab nodes
+    safe_mb = min(total_mb * 0.70, avail_mb - 64)
+    if safe_mb < 64:
+        safe_mb = max(48.0, avail_mb * 0.40)
+
+    sb = int(safe_mb * 0.20)
+    # Lab / small VM floors & caps
+    if total_mb < 1024:
+        sb = max(32, min(sb, 96))
+    elif total_mb < 2048:
+        sb = max(64, min(sb, 128))
+    else:
+        sb = max(128, min(sb, 8192))
+
+    print(f"{int(sb)}MB")
+    print(f"total_mb={int(total_mb)} avail_mb={int(avail_mb)} cgroup_mb={int(cg_kb/1024) if cg_kb else 0} safe_mb={int(safe_mb)}")
+    PY
+  args:
+    executable: /bin/bash
+  register: postgresql_memory_calc
+  changed_when: false
+  failed_when: false
+  when: (postgresql_shared_buffers | default('calculate')) | string | lower == 'calculate'
+
+- name: Apply calculated shared_buffers
+  set_fact:
+    postgresql_shared_buffers: "{{ postgresql_memory_calc.stdout_lines[0] | trim }}"
+  when:
+    - (postgresql_shared_buffers | default('calculate')) | string | lower == 'calculate'
+    - (postgresql_memory_calc.stdout_lines | default([]) | length) >= 1
+    - (postgresql_memory_calc.stdout_lines[0] | default('')) is match('^[0-9]+MB$')
+
+- name: Fallback shared_buffers for small hosts when calculate failed
+  set_fact:
+    postgresql_shared_buffers: "64MB"
+  when: not ((postgresql_shared_buffers | default('')) is match('^[0-9]+MB$'))
+
+- name: Show standalone memory sizing
+  debug:
+    msg: >-
+      shared_buffers={{ postgresql_shared_buffers }}
+      ({{ postgresql_memory_calc.stdout_lines[1] | default('fixed/default') if postgresql_memory_calc is defined else 'fixed/default' }})

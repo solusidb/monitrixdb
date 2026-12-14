@@ -1,0 +1,17 @@
+---
+# Reserved for inventory compatibility; the role no longer edits systemd units (was error-prone).
+tuning_postgres_fix_systemd_config_file: false
+
+# Memory budget for auto-tune (avoid OOM / host freeze after apply)
+# Fraction of "safe" RAM after OS reserve reserved for PostgreSQL working set worst-case estimate
+tuning_postgres_pg_ram_budget_fraction: "0.62"
+# shared_buffers: fraction of safe RAM (cap applied separately in tasks)
+tuning_postgres_shared_buffers_fraction: "0.20"
+# Pool for work_mem worst-case (work_mem * max_connections * parallel_factor) as fraction of safe RAM
+tuning_postgres_work_mem_pool_fraction: "0.10"
+# Assume up to N concurrent memory-heavy operators per connection (sort/hash) for worst-case bound
+tuning_postgres_work_mem_parallel_factor: "3"
+# Hard caps (MB)
+tuning_postgres_shared_buffers_max_mb: 8192
+tuning_postgres_work_mem_max_mb: 32
+tuning_postgres_work_mem_min_mb: 4

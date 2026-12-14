@@ -1,0 +1,16 @@
+# Managed by dbOne mongodb_shard (config server)
+storage:
+  dbPath: {{ mongodb_data_root }}/configdb
+systemLog:
+  destination: file
+  logAppend: true
+  path: {{ mongodb_log_dir }}/mongod-config.log
+net:
+  port: {{ mongodb_shard_config_port }}
+  bindIp: {{ mongodb_bind_ip }}
+processManagement:
+  timeZoneInfo: /usr/share/zoneinfo
+replication:
+  replSetName: {{ mongodb_shard_config_repl_set }}
+sharding:
+  clusterRole: configsvr

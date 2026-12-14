@@ -1,0 +1,177 @@
+{
+  "dashboard": {
+    "title": "PostgreSQL Cluster - {{cluster_name}}",
+    "tags": ["postgresql", "dbaas", "{{cluster_name}}"],
+    "timezone": "browser",
+    "refresh": "30s",
+    "schemaVersion": 38,
+    "version": 1,
+    "panels": [
+      {
+        "id": 1,
+        "title": "Database Uptime",
+        "type": "stat",
+        "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
+        "targets": [{
+          "expr": "time() - pg_postmaster_start_time_seconds{cluster=\"{{cluster_name}}\"}",
+          "legendFormat": "uptime"
+        }],
+        "fieldConfig": {
+          "defaults": {"unit": "dtdurations", "decimals": 2}
+        }
+      },
+      {
+        "id": 2,
+        "title": "Active Connections",
+        "type": "stat",
+        "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0},
+        "targets": [{
+          "expr": "pg_stat_database_numbackends{cluster=\"{{cluster_name}}\"}",
+          "legendFormat": "connections"
+        }]
+      },
+      {
+        "id": 3,
+        "title": "Replication Lag",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+        "targets": [{
+          "expr": "pg_replication_lag_seconds{cluster=\"{{cluster_name}}\"}",
+          "legendFormat": "{{instance}}"
+        }],
+        "yaxes": [
+          {"format": "s", "label": "Lag (seconds)"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 4,
+        "title": "Transactions Per Second",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
+        "targets": [{
+          "expr": "rate(pg_stat_database_xact_commit{cluster=\"{{cluster_name}}\"}[5m]) + rate(pg_stat_database_xact_rollback{cluster=\"{{cluster_name}}\"}[5m])",
+          "legendFormat": "TPS"
+        }]
+      },
+      {
+        "id": 5,
+        "title": "WAL Rate",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
+        "targets": [{
+          "expr": "rate(pg_wal_bytes_total{cluster=\"{{cluster_name}}\"}[5m])",
+          "legendFormat": "{{instance}}"
+        }],
+        "yaxes": [
+          {"format": "Bps"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 6,
+        "title": "Cache Hit Ratio",
+        "type": "gauge",
+        "gridPos": {"h": 8, "w": 6, "x": 0, "y": 12},
+        "targets": [{
+          "expr": "avg(pg_stat_database_blks_hit{cluster=\"{{cluster_name}}\"} / (pg_stat_database_blks_hit{cluster=\"{{cluster_name}}\"} + pg_stat_database_blks_read{cluster=\"{{cluster_name}}\"}))",
+          "legendFormat": "Hit Ratio"
+        }],
+        "fieldConfig": {
+          "defaults": {"unit": "percentunit", "min": 0, "max": 1}
+        }
+      },
+      {
+        "id": 7,
+        "title": "Database Size",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 6, "x": 6, "y": 12},
+        "targets": [{
+          "expr": "pg_database_size_bytes{cluster=\"{{cluster_name}}\"}",
+          "legendFormat": "{{datname}}"
+        }],
+        "yaxes": [
+          {"format": "bytes"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 8,
+        "title": "Long Running Queries",
+        "type": "table",
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
+        "targets": [{
+          "expr": "pg_stat_activity_count{cluster=\"{{cluster_name}}\",state=\"active\"}",
+          "format": "table",
+          "legendFormat": ""
+        }]
+      },
+      {
+        "id": 9,
+        "title": "Disk I/O",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 0, "y": 20},
+        "targets": [
+          {
+            "expr": "rate(node_disk_read_bytes_total{cluster=\"{{cluster_name}}\"}[5m])",
+            "legendFormat": "{{instance}} Read"
+          },
+          {
+            "expr": "rate(node_disk_written_bytes_total{cluster=\"{{cluster_name}}\"}[5m])",
+            "legendFormat": "{{instance}} Write"
+          }
+        ],
+        "yaxes": [
+          {"format": "Bps"},
+          {"format": "short"}
+        ]
+      },
+      {
+        "id": 10,
+        "title": "CPU Usage",
+        "type": "graph",
+        "gridPos": {"h": 8, "w": 12, "x": 12, "y": 20},
+        "targets": [{
+          "expr": "100 - (avg by (instance) (rate(node_cpu_seconds_total{cluster=\"{{cluster_name}}\",mode=\"idle\"}[5m])) * 100)",
+          "legendFormat": "{{instance}}"
+        }],
+        "yaxes": [
+          {"format": "percent", "max": 100},
+          {"format": "short"}
+        ]
+      }
+    ]
+  }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

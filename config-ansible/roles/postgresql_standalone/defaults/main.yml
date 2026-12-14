@@ -1,0 +1,13 @@
+---
+# Single-node PostgreSQL (no Patroni / etcd)
+postgresql_version: "16"
+postgresql_port: 5432
+postgresql_prefer_pgdg: true
+postgres_password: "postgres"
+data_directory: "/var/lib/postgresql/{{ postgresql_version }}/main"
+postgresql_listen_addresses: "0.0.0.0"
+postgresql_max_connections: 100
+# "calculate" = size from RAM/cgroup (lab nodes ~900MiB must not use 256MB fixed)
+postgresql_shared_buffers: "calculate"
+extensions: []
+force_clean_install: false

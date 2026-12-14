@@ -1,0 +1,153 @@
+---
+# Install and run ClickHouse exporter for Prometheus (scrapes ClickHouse HTTP :8123)
+# Runs when prometheus_exporter_install_clickhouse | default(false) is true
+
+- name: Set clickhouse exporter architecture
+  set_fact:
+    clickhouse_exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+
+- name: Install dependencies for building clickhouse_exporter (Debian)
+  become: yes
+  apt:
+    name: [golang-go, git]
+    state: present
+    update_cache: yes
+  when:
+    - ansible_os_family | lower == 'debian'
+    - not clickhouse_exporter_download_url | default('') | trim
+
+- name: Install dependencies for building clickhouse_exporter (RedHat)
+  become: yes
+  yum:
+    name: [golang, git]
+    state: present
+  when:
+    - ansible_os_family | lower == 'redhat'
+    - not clickhouse_exporter_download_url | default('') | trim
+
+- name: Install dependencies for building clickhouse_exporter (SUSE or Alpine)
+  become: yes
+  package:
+    name: [go, git]
+    state: present
+  when:
+    - ansible_os_family | lower in ['suse', 'alpine']
+    - not clickhouse_exporter_download_url | default('') | trim
+
+# Pin to a commit that uses Go 1.20 (master requires Go 1.24 which is not yet available)
+# Commit 2e28b7c70f0ad9dc9f1620217869a599a7f2a890 = Dec 2023, go.mod go 1.20, same ./exporter layout
+- name: Build clickhouse_exporter from source
+  become: yes
+  block:
+    - name: Remove stale clickhouse_exporter build dir (force fresh build)
+      file:
+        path: /tmp/clickhouse_exporter_build
+        state: absent
+      when: not clickhouse_exporter_download_url | default('') | trim
+
+    - name: Clone ClickHouse clickhouse_exporter (pinned ref for Go 1.20 compatibility)
+      git:
+        repo: https://github.com/ClickHouse/clickhouse_exporter.git
+        dest: /tmp/clickhouse_exporter_build
+        version: "2e28b7c70f0ad9dc9f1620217869a599a7f2a890"
+        force: yes
+      when: not clickhouse_exporter_download_url | default('') | trim
+
+    # Build from repo root: package main is in clickhouse_exporter.go (./exporter is library → would produce .a)
+    - name: Build clickhouse_exporter binary
+      command: go build -o clickhouse_exporter .
+      args:
+        chdir: /tmp/clickhouse_exporter_build
+        creates: /tmp/clickhouse_exporter_build/clickhouse_exporter
+      when: not clickhouse_exporter_download_url | default('') | trim
+      environment:
+        GOTOOLCHAIN: "local"
+
+    - name: Ensure clickhouse_exporter build output is ELF binary
+      command: file /tmp/clickhouse_exporter_build/clickhouse_exporter
+      register: clickhouse_exporter_file_check
+      changed_when: false
+      when: not clickhouse_exporter_download_url | default('') | trim
+
+    - name: Fail if clickhouse_exporter is not an ELF executable
+      fail:
+        msg: "clickhouse_exporter build produced non-ELF file: {{ clickhouse_exporter_file_check.stdout }}. Remove /tmp/clickhouse_exporter_build and re-run."
+      when:
+        - not clickhouse_exporter_download_url | default('') | trim
+        - "'ELF' not in (clickhouse_exporter_file_check.stdout | default(''))"
+
+    # Prefer `install` over copy+remote_src: on some hosts Ansible's copy module
+    # reports "Source … not found" even right after `file` confirms the ELF binary.
+    - name: Install clickhouse_exporter binary (from build)
+      command: >
+        install -o prometheus -g prometheus -m 0755
+        /tmp/clickhouse_exporter_build/clickhouse_exporter
+        {{ clickhouse_exporter_binary_path }}
+      when: not clickhouse_exporter_download_url | default('') | trim
+
+    - name: Remove clickhouse_exporter build directory
+      file:
+        path: /tmp/clickhouse_exporter_build
+        state: absent
+      when: not clickhouse_exporter_download_url | default('') | trim
+  when: not clickhouse_exporter_download_url | default('') | trim
+
+# When clickhouse_exporter_download_url is set, you can add a get_url + unarchive + copy block here.
+# By default we build from source (above).
+
+- name: Create systemd unit for clickhouse_exporter
+  become: yes
+  when: ansible_service_mgr | default('systemd') == 'systemd'
+  copy:
+    dest: /etc/systemd/system/clickhouse_exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Prometheus ClickHouse Exporter
+      Wants=network-online.target
+      After=network-online.target clickhouse-server.service
+
+      [Service]
+      User=prometheus
+      Group=prometheus
+      Type=simple
+      Environment="CLICKHOUSE_SCRAPE_URI={{ clickhouse_exporter_scrape_uri | default('http://127.0.0.1:8123') }}"
+      ExecStart={{ clickhouse_exporter_binary_path }} -scrape_uri {{ clickhouse_exporter_scrape_uri | default('http://127.0.0.1:8123') }} -telemetry.address {{ clickhouse_exporter_listen_address | default('0.0.0.0') }}:{{ clickhouse_exporter_port }}
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart clickhouse exporter
+
+- name: Register clickhouse_exporter with OpenRC
+  become: yes
+  when: ansible_service_mgr | default('') == 'openrc'
+  copy:
+    dest: /etc/init.d/clickhouse_exporter
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/sbin/openrc-run
+      name="clickhouse_exporter"
+      command="{{ clickhouse_exporter_binary_path }}"
+      command_args="-scrape_uri {{ clickhouse_exporter_scrape_uri | default('http://127.0.0.1:8123') }} -telemetry.address {{ clickhouse_exporter_listen_address | default('0.0.0.0') }}:{{ clickhouse_exporter_port }}"
+      command_user="prometheus"
+      command_background=true
+      pidfile="/run/clickhouse_exporter.pid"
+      depend() { need net; }
+  notify: Restart clickhouse exporter openrc
+
+- name: Flush handlers (clickhouse exporter)
+  meta: flush_handlers
+
+- name: Enable and start clickhouse_exporter
+  become: yes
+  when: ansible_service_mgr | default('systemd') == 'systemd'
+  systemd:
+    name: clickhouse_exporter
+    state: started
+    enabled: yes
+    daemon_reload: yes

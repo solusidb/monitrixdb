@@ -1,0 +1,214 @@
+# MonitrixDB — all-in-one on a single VM
+# Managed PostgreSQL/MySQL customer nodes are NOT included (provision later).
+#
+# Usage:
+#   cp .env.docker.example .env.docker
+#   docker compose --env-file .env.docker up -d --build
+#
+# Public host (via Caddy):
+#   https://demo.monitrixdb.com → MonitrixDB UI
+#
+# Direct ports:
+#   3000 FE · 8000 API · 9090 Prom · 8200 Vault
+
+name: dbone
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      - frontend
+    ports:
+      - "${HTTP_HOST_PORT:-80}:80"
+      - "${HTTPS_HOST_PORT:-443}:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      FRONTEND_PUBLIC_URL: ${FRONTEND_PUBLIC_URL:-https://demo.monitrixdb.com}
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPER_PASSWORD:-changeme}
+      DB_PASSWORD: ${DB_PASSWORD:-changeme}
+    volumes:
+      - dbone_pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init-databases.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Vault in -dev mode is for local/demo only — not production-safe
+  vault:
+    image: hashicorp/vault:1.16
+    restart: unless-stopped
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
+      VAULT_ADDR: http://0.0.0.0:8200
+    command: ["server", "-dev", "-dev-listen-address=0.0.0.0:8200", "-dev-root-token-id=${VAULT_DEV_TOKEN:-changeme-vault-dev-token}"]
+    ports:
+      - "127.0.0.1:${VAULT_HOST_PORT:-8200}:8200"
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./monitoring/prometheus/recording_rules.yml:/etc/prometheus/recording_rules.yml:ro
+      - prometheus_sd:/prometheus_sd
+      - dbone_promdata:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/control-plane/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      PROMETHEUS_URL: http://prometheus:9090
+      VAULT_URL: http://vault:8200
+      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
+      PROM_SD_DIR: /prometheus_sd
+      BACKEND_URL: ${BACKEND_PUBLIC_URL:-https://demo.monitrixdb.com}
+      FRONTEND_URL: ${FRONTEND_PUBLIC_URL:-https://demo.monitrixdb.com}
+      BACKEND_SERVER_IP: ${BACKEND_SERVER_IP:-}
+      SECRET_KEY: ${SECRET_KEY:-change-me-secret-key-min-32-chars-long}
+      JWT_SECRET: ${JWT_SECRET:-change-me-jwt-secret-min-32-chars-long}
+      LICENSE_SIGNING_SECRET: ${LICENSE_SIGNING_SECRET:-change-me-license-signing-secret}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      # Login activity emails → info@monitrixdb.com
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-noreply@monitrixdb.com}
+      SMTP_TLS: ${SMTP_TLS:-true}
+      SMTP_SSL: ${SMTP_SSL:-false}
+      LOGIN_NOTIFY_TO: ${LOGIN_NOTIFY_TO:-info@monitrixdb.com}
+      LOGIN_NOTIFY_ENABLED: ${LOGIN_NOTIFY_ENABLED:-true}
+      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-https://demo.monitrixdb.com/auth/google/callback}
+      JOB_LOGS_DIR: /opt/dbOne/control-plane/logs
+      ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
+      DEFAULT_USERNAME: ${DEFAULT_USERNAME:-admin}
+      DEFAULT_PASSWORD: ${DEFAULT_PASSWORD:-ChangeMe-MonitrixDB-Now!}
+      ENABLE_LOGIN_RATE_LIMIT: ${ENABLE_LOGIN_RATE_LIMIT:-true}
+      ADD_SECURITY_HEADERS: ${ADD_SECURITY_HEADERS:-true}
+    volumes:
+      - prometheus_sd:/prometheus_sd
+      - job_logs:/opt/dbOne/control-plane/logs
+      - ./config-ansible:/opt/dbOne/config-ansible:ro
+      - ${SSH_DIR:-./docker/ssh}:/root/.ssh:ro
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    command: ["api"]
+
+  celery-worker:
+    build:
+      context: .
+      dockerfile: docker/control-plane/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      PROMETHEUS_URL: http://prometheus:9090
+      VAULT_URL: http://vault:8200
+      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
+      PROM_SD_DIR: /prometheus_sd
+      BACKEND_SERVER_IP: ${BACKEND_SERVER_IP:-}
+      CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-2}
+      # Process-pool autoscale: "max,min" e.g. 10,2 — omit to use fixed CELERY_CONCURRENCY
+      CELERY_AUTOSCALE: ${CELERY_AUTOSCALE:-}
+      CELERY_LOGLEVEL: ${CELERY_LOGLEVEL:-info}
+      JOB_LOGS_DIR: /opt/dbOne/control-plane/logs
+    volumes:
+      - prometheus_sd:/prometheus_sd
+      - job_logs:/opt/dbOne/control-plane/logs
+      - ./config-ansible:/opt/dbOne/config-ansible
+      - ${SSH_DIR:-./docker/ssh}:/root/.ssh:ro
+    command: ["worker"]
+
+  celery-beat:
+    build:
+      context: .
+      dockerfile: docker/control-plane/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      PROMETHEUS_URL: http://prometheus:9090
+      VAULT_URL: http://vault:8200
+      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
+      CELERY_LOGLEVEL: ${CELERY_LOGLEVEL:-info}
+    command: ["beat"]
+
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend/Dockerfile
+      args:
+        BACKEND_URL: http://api:8000
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      # Server-side only (rewrites / RSC). Browser axios uses same-origin /api.
+      BACKEND_URL: http://api:8000
+    ports:
+      - "${FRONTEND_HOST_PORT:-3000}:3000"
+
+volumes:
+  dbone_pgdata:
+  dbone_promdata:
+  prometheus_sd:
+  job_logs:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,42 @@
+{
+  "title": "Cluster Overview",
+  "timezone": "browser",
+  "schemaVersion": 36,
+  "version": 1,
+  "panels": [
+    {"type": "stat", "title": "Replication Lag (s)", "datasource": "Prometheus", "targets": [{"expr": "pg_replication_lag_seconds"}]},
+    {"type": "stat", "title": "WAL Rate (MB/s)", "datasource": "Prometheus", "targets": [{"expr": "rate(pg_wal_bytes_total[5m])/1024/1024"}]}
+  ],
+  "templating": {"list": []}
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

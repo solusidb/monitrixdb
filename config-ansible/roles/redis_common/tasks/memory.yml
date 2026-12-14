@@ -1,0 +1,56 @@
+# "1gb" / "auto" means size maxmemory from free RAM on this node.
+# Extra-vars (-e redis_maxmemory=1gb) beat set_fact for the same name, so the
+# sized value is written to redis_maxmemory_effective for templates.
+
+- name: Read node memory for Redis maxmemory
+  become: yes
+  shell: |
+    python3 - <<'PY'
+    import pathlib
+    total_kb = avail_kb = 0
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "MemTotal:":
+            total_kb = int(parts[1])
+        elif parts[0] == "MemAvailable:":
+            avail_kb = int(parts[1])
+    total_gb = total_kb / 1024 / 1024
+    avail_gb = avail_kb / 1024 / 1024
+    safe = min(total_gb * 0.70, avail_gb * 0.80)
+    if avail_gb - 0.5 < safe:
+        safe = max(0.064, avail_gb - 0.5)
+    if total_gb < 4 or avail_gb < 1:
+        size_gb = min(0.5, max(0.064, safe * 0.50))
+    else:
+        size_gb = min(4.0, max(0.256, safe * 0.50))
+    cap = max(0.064, avail_gb - 0.5)
+    if size_gb > cap:
+        size_gb = cap
+    mb = max(64, int(size_gb * 1024) // 64 * 64)
+    print(f"{mb // 1024}gb" if mb >= 1024 and mb % 1024 == 0 else f"{mb}mb")
+    PY
+  args:
+    executable: /bin/bash
+  register: redis_memory_calc
+  changed_when: false
+  failed_when: false
+  when: (redis_maxmemory | default('1gb') | string) in ['1gb', 'auto']
+
+- name: Apply RAM-based Redis maxmemory
+  ansible.builtin.set_fact:
+    redis_maxmemory_effective: "{{ redis_memory_calc.stdout | trim }}"
+  when:
+    - (redis_maxmemory | default('1gb') | string) in ['1gb', 'auto']
+    - redis_memory_calc.stdout | default('') | trim | length > 0
+
+- name: Keep explicit Redis maxmemory
+  ansible.builtin.set_fact:
+    redis_maxmemory_effective: "{{ redis_maxmemory }}"
+  when: (redis_maxmemory | default('1gb') | string) not in ['1gb', 'auto']
+
+- name: Fallback Redis maxmemory if sizing unavailable
+  ansible.builtin.set_fact:
+    redis_maxmemory_effective: "256mb"
+  when: redis_maxmemory_effective is not defined

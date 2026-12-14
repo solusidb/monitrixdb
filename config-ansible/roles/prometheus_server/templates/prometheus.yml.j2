@@ -1,0 +1,128 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s  # Must be less than scrape_interval (15s)
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:{{ prometheus_port }}']
+
+  - job_name: 'node_exporter'
+    scrape_timeout: 10s  # Per-job timeout override for node_exporter
+    metrics_path: /metrics
+    static_configs:
+{% set node_targets = namespace(items=[]) %}
+{% for target in prometheus_scrape_targets | default([]) %}
+{% set _ = node_targets.items.append(target ~ ':' ~ node_exporter_port) %}
+{% endfor %}
+      - targets: {{ node_targets.items | default([]) | to_nice_yaml(indent=8, width=80) | trim | replace('\n', '\n        ') or '[]' }}
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_node_exporter_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_node_exporter_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'postgres_exporter'
+    scrape_timeout: 10s  # Per-job timeout override for postgres_exporter
+    metrics_path: /metrics
+    static_configs:
+{% set postgres_targets = namespace(items=[]) %}
+{% for target in prometheus_scrape_targets | default([]) %}
+{% set _ = postgres_targets.items.append(target ~ ':' ~ postgres_exporter_port) %}
+{% endfor %}
+      - targets: {{ postgres_targets.items | default([]) | to_nice_yaml(indent=8, width=80) | trim | replace('\n', '\n        ') or '[]' }}
+    file_sd_configs:
+      - files:
+          - "/etc/prometheus/file_sd/postgres_targets.yml"
+          # Prefer Docker shared volume; keep /tmp for host/dev installs
+          - "/prometheus_sd/cluster_*_postgres_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_postgres_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'mysql_exporter'
+    scrape_timeout: 10s  # Per-job timeout override for mysql_exporter
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/etc/prometheus/file_sd/mysql_targets.yml"
+          - "/prometheus_sd/cluster_*_mysql_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_mysql_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'redis_exporter'
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_redis_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_redis_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'clickhouse_exporter'
+    scrape_timeout: 25s
+    scrape_interval: 30s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_clickhouse_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_clickhouse_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'mongodb_exporter'
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_mongodb_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_mongodb_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'haproxy_exporter'
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_haproxy_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_haproxy_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'pgbouncer_exporter'
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_pgbouncer_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_pgbouncer_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'etcd'
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_etcd_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_etcd_targets.yml"
+        refresh_interval: 30s
+
+  - job_name: 'proxysql'
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    file_sd_configs:
+      - files:
+          - "/prometheus_sd/cluster_*_proxysql_targets.yml"
+          - "/tmp/prometheus_sd/cluster_*_proxysql_targets.yml"
+        refresh_interval: 30s
+
+  # NOTE: Patroni job is disabled — REST API is JSON, not Prometheus text format.
+  # Patroni health is monitored via REST from the control plane; DCS metrics come from etcd job above.
+
+rule_files:
+{% if ansible_system == 'Darwin' %}
+  - "{{ prometheus_config_dir | default('/opt/homebrew/etc') }}/alerts.yml"
+  - "{{ prometheus_config_dir | default('/opt/homebrew/etc') }}/recording_rules.yml"
+{% else %}
+  - "/etc/prometheus/alerts.yml"
+  - "/etc/prometheus/recording_rules.yml"
+{% endif %}
+

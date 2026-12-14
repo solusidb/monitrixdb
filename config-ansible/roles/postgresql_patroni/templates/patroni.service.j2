@@ -1,0 +1,28 @@
+[Unit]
+Description=Runners to orchestrate a high-availability PostgreSQL (Port {{ postgresql_port | default(5432) }})
+After=syslog.target network.target etcd.service
+Wants=etcd.service
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStart={{ patroni_binary_path | default('/usr/local/bin/patroni') }} {{ patroni_config_path | default('/etc/patroni/patroni.yml') }}
+ExecReload=/bin/kill -HUP $MAINPID
+KillMode=process
+TimeoutStartSec=120s
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=5
+Environment="PATRONI_CONFIG_PATH={{ patroni_config_path | default('/etc/patroni/patroni.yml') }}"
+Environment="PATH=/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[Install]
+WantedBy=multi-user.target
+
+
+
+
+
+
+

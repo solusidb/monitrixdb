@@ -1,0 +1,1894 @@
+---
+# PostgreSQL pgedge Master-Master Role
+# This role installs PostgreSQL using pgedge for master-master replication
+
+# Set become method and flags to avoid ACL issues
+- name: Set become method to avoid ACL issues
+  set_fact:
+    ansible_become_method: sudo
+    ansible_become_flags: "-H -S -n"
+
+- name: Determine OS family
+  set_fact:
+    os_family: "{{ ansible_os_family | lower }}"
+
+- name: Detect package manager
+  become: yes
+  shell: |
+    if command -v apt-get &> /dev/null; then
+      echo "apt"
+    elif command -v dnf &> /dev/null; then
+      echo "dnf"
+    elif command -v yum &> /dev/null; then
+      echo "yum"
+    elif command -v zypper &> /dev/null; then
+      echo "zypper"
+    else
+      echo "unknown"
+    fi
+  register: pkg_manager
+  changed_when: false
+  failed_when: false
+
+# ============================================
+# CLEANUP EXISTING INSTALLATION (if requested)
+# ============================================
+- name: Check for existing PostgreSQL installations
+  become: yes
+  shell: |
+    PKG_MGR="{{ pkg_manager['stdout'] | default('unknown') }}"
+    FOUND=""
+    
+    case "$PKG_MGR" in
+      apt)
+        if dpkg -l | grep -qE '^ii.*postgresql'; then
+          FOUND="postgresql"
+        fi
+        ;;
+      dnf|yum)
+        if rpm -qa | grep -qE '^postgresql'; then
+          FOUND="postgresql"
+        fi
+        ;;
+      zypper)
+        if rpm -qa | grep -qE '^postgresql'; then
+          FOUND="postgresql"
+        fi
+        ;;
+    esac
+    
+    if [ -d "{{ pgedge_home }}" ]; then
+      FOUND="${FOUND} pgedge"
+    fi
+    
+    echo "$FOUND"
+  register: existing_installations
+  changed_when: false
+  failed_when: false
+  when: force_clean_install | default(false)
+
+- name: Stop existing PostgreSQL services (skip if service not present)
+  become: yes
+  shell: |
+    for svc in postgresql postgresql@{{ postgresql_version }}-main pgedge; do
+      systemctl stop "$svc" 2>/dev/null || true
+      systemctl disable "$svc" 2>/dev/null || true
+    done
+  args:
+    executable: /bin/bash
+  when: force_clean_install | default(false) and existing_installations.stdout != ""
+  failed_when: false
+
+- name: Remove existing PostgreSQL packages
+  become: yes
+  package:
+    name: "{{ item }}"
+    state: absent
+  loop:
+    - postgresql-{{ postgresql_version }}
+    - postgresql-common
+    - postgresql-contrib-{{ postgresql_version }}
+  ignore_errors: yes
+  when: 
+    - force_clean_install | default(false)
+    - existing_installations.stdout is search("postgresql")
+
+- name: Remove existing pgedge installation
+  become: yes
+  file:
+    path: "{{ pgedge_home }}"
+    state: absent
+  ignore_errors: yes
+  when: 
+    - force_clean_install | default(false)
+    - (existing_installations['stdout'] | default('')) is search("pgedge")
+
+- name: Remove existing data directory
+  become: yes
+  file:
+    path: "{{ data_directory }}"
+    state: absent
+  ignore_errors: yes
+  when: force_clean_install | default(false)
+
+# ============================================
+# INSTALL PREREQUISITES
+# ============================================
+# Update apt cache dulu agar paket tidak 404 (mirror kadang pindah versi)
+- name: Update apt cache before prerequisites
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 0
+  when: os_family == "debian"
+
+- name: Install prerequisites (Debian/Ubuntu)
+  become: yes
+  apt:
+    update_cache: no
+    name:
+      - curl
+      - wget
+      - git
+      - python3
+      - python3-pip
+      - build-essential
+      - libreadline-dev
+      - zlib1g-dev
+      - libssl-dev
+    state: present
+  when: os_family == "debian"
+
+- name: Install prerequisites (RHEL/CentOS)
+  become: yes
+  package:
+    name:
+      - curl
+      - wget
+      - git
+      - python3
+      - python3-pip
+      - gcc
+      - make
+      - readline-devel
+      - zlib-devel
+      - openssl-devel
+    state: present
+  when: os_family == "redhat"
+
+# ============================================
+# INSTALL PGEDGE
+# ============================================
+- name: Create pgedge user
+  become: yes
+  user:
+    name: pgedge
+    system: yes
+    shell: /bin/bash
+    home: "{{ pgedge_home }}"
+    create_home: yes
+
+- name: Create postgres group (for compatibility)
+  become: yes
+  group:
+    name: postgres
+    system: yes
+    state: present
+
+- name: Create postgres user (for compatibility with standard psql usage)
+  become: yes
+  user:
+    name: postgres
+    system: yes
+    shell: /bin/bash
+    home: /var/lib/postgresql
+    create_home: yes
+    group: postgres
+    groups: pgedge
+    append: yes
+
+- name: Add pgedge user to postgres group
+  become: yes
+  user:
+    name: pgedge
+    groups: postgres
+    append: yes
+
+- name: Create data directory parent folders
+  become: yes
+  file:
+    path: "{{ data_directory | dirname }}"
+    state: directory
+    owner: pgedge
+    group: postgres
+    mode: '0755'
+    recurse: yes
+  when: data_directory is defined
+
+# --- PgEdge installer download (strategy: robust | smart | proxy | simple) ---
+- name: Ensure pgedge home directory exists
+  file:
+    path: "{{ pgedge_home }}"
+    state: directory
+    owner: pgedge
+    group: pgedge
+    mode: '0755'
+  become: yes
+  when: install_software | default(true)
+
+- name: Download pgedge installer (robust fallback)
+  include_tasks: pgedge_download_robust.yml
+  when:
+    - install_software | default(true)
+    - pgedge_download_strategy | default('robust') == 'robust'
+
+- name: Download pgedge installer (smart mirror selection)
+  include_tasks: pgedge_download_smart.yml
+  when:
+    - install_software | default(true)
+    - pgedge_download_strategy | default('robust') == 'smart'
+
+- name: Download pgedge installer (proxy / offline)
+  include_tasks: pgedge_download_proxy.yml
+  when:
+    - install_software | default(true)
+    - pgedge_download_strategy | default('robust') == 'proxy'
+
+- name: Download pgedge installer (simple, single source)
+  include_tasks: pgedge_download_simple.yml
+  when:
+    - install_software | default(true)
+    - pgedge_download_strategy | default('robust') == 'simple'
+
+- name: Deploy install script to pgedge home
+  copy:
+    src: /tmp/pgedge_install.py
+    dest: "{{ pgedge_home }}/install.py"
+    mode: '0755'
+    owner: pgedge
+    group: pgedge
+    remote_src: yes
+  become: yes
+  when: install_software | default(true)
+
+# ============================================
+# PYTHON UNTUK PGEDGE (fleksibel per node)
+# Alur: (1) Cek kebutuhan di node (detect as pgedge). (2) Jika sudah ada 3.12/3.11/3.10, pakai itu.
+# (3) Jika belum ada (mis. default 3.13), cek dulu apakah sudah terpasang di node; lalu install jika perlu (apt/dnf/zypper).
+# (4) Resolve path sebagai user pgedge agar sesuai lingkungan node. (5) Semua task pgedge pakai alternate + runtime fallback.
+# ============================================
+- name: Detect Python for pgedge early (avoid Python 3.13)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    PY_VER=$(python3 --version 2>&1 || true)
+    if echo "$PY_VER" | grep -q "3\.13"; then
+      for py in python3.12 python3.11 python3.10; do
+        if command -v $py &>/dev/null; then
+          echo "USE:$(command -v $py)"
+          exit 0
+        fi
+      done
+      echo "PY313_NO_ALT" >&2
+      exit 1
+    fi
+    echo "SKIP"
+  register: pgedge_python_detect_early
+  changed_when: false
+  failed_when: false
+  when: install_software | default(true)
+
+- name: Set pgedge alternate Python from early detect when alternate found
+  set_fact:
+    pgedge_alternate_python: "{{ ((pgedge_python_detect_early['stdout'] | default('')) | trim | regex_replace('^USE:', '') | trim) }}"
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['stdout'] | default('')) is search("USE:")
+    - ((pgedge_python_detect_early['stdout'] | default('')) | trim | regex_replace('^USE:', '') | trim | length) > 0
+
+# Cek apa yang sudah ada di node: cari Python 3.12/3.11/3.10 (sesuai kebutuhan pgedge) sebagai user pgedge
+- name: Resolve path to supported Python (check existing on node, as pgedge)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    PATH="/usr/bin:/usr/local/bin:$PATH" command -v python3.12 2>/dev/null || \
+    PATH="/usr/bin:/usr/local/bin:$PATH" command -v python3.11 2>/dev/null || \
+    PATH="/usr/bin:/usr/local/bin:$PATH" command -v python3.10 2>/dev/null || true
+  register: pgedge_python_resolved_existing
+  changed_when: false
+  when:
+    - install_software | default(true)
+    - pgedge_alternate_python | default('') == ''
+
+- name: Set pgedge alternate Python from existing on node (sesuai kebutuhan)
+  set_fact:
+    pgedge_alternate_python: "{{ (pgedge_python_resolved_existing | default({})).get('stdout', '') | trim }}"
+  when:
+    - install_software | default(true)
+    - pgedge_python_resolved_existing is defined
+    - ((pgedge_python_resolved_existing | default({})).get('stdout', '') | trim | length) > 0
+
+# Auto-install supported Python when default is 3.13 dan belum ada alternate di node
+- name: Update apt cache before auto-install Python (Python 3.13 detected)
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['rc'] | default(0)) != 0
+    - (pgedge_python_detect_early['stderr'] | default('')) is search("PY313_NO_ALT")
+    - pgedge_alternate_python | default('') == ''
+    - (pkg_manager['stdout'] | default('')) == 'apt'
+
+- name: Install Python 3.12 for pgedge when default is 3.13 (Debian/Ubuntu, auto)
+  become: yes
+  apt:
+    name:
+      - python3.12
+      - python3.12-venv
+      - python3.12-dev
+    state: present
+    update_cache: no  # Already updated in previous task
+  register: pgedge_install_python312_early
+  ignore_errors: yes
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['rc'] | default(0)) != 0
+    - (pgedge_python_detect_early['stderr'] | default('')) is search("PY313_NO_ALT")
+    - pgedge_alternate_python | default('') == ''
+    - (pkg_manager['stdout'] | default('')) == 'apt'
+
+- name: Verify Python 3.12 installation immediately (Debian/Ubuntu)
+  become: yes
+  shell: |
+    # Force rehash and find python3.12
+    hash -r 2>/dev/null || true
+    command -v python3.12 || which python3.12 || find /usr/bin /usr/local/bin -name "python3.12" -type f 2>/dev/null | head -1
+  register: python312_verify_apt
+  changed_when: false
+  when:
+    - install_software | default(true)
+    - pgedge_install_python312_early is defined
+    - pgedge_install_python312_early is succeeded
+    - (pkg_manager['stdout'] | default('')) == 'apt'
+
+- name: Set pgedge alternate Python immediately after apt install
+  set_fact:
+    pgedge_alternate_python: "{{ (python312_verify_apt.stdout | default('')) | trim }}"
+  when:
+    - install_software | default(true)
+    - python312_verify_apt is defined
+    - (python312_verify_apt.stdout | default('') | trim | length) > 0
+
+
+- name: Install Python 3.11 for pgedge when 3.12 not available (Debian/Ubuntu, fallback)
+  become: yes
+  package:
+    name:
+      - python3.11
+      - python3.11-venv
+      - python3.11-minimal
+    state: present
+  register: pgedge_install_python311_apt
+  ignore_errors: yes
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['rc'] | default(0)) != 0
+    - (pgedge_python_detect_early['stderr'] | default('')) is search("PY313_NO_ALT")
+    - pgedge_alternate_python | default('') == ''
+    - (pkg_manager['stdout'] | default('')) == 'apt'
+    - pgedge_install_python312_early is defined
+    - (pgedge_install_python312_early | default({})).get('rc', 0) != 0
+
+- name: Install Python 3.11 or 3.12 for pgedge when default is 3.13 (RHEL/CentOS/Fedora, auto)
+  become: yes
+  package:
+    name:
+      - python3.11
+      - python3.12
+    state: present
+  register: pgedge_install_python_rh
+  ignore_errors: yes
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['rc'] | default(0)) != 0
+    - (pgedge_python_detect_early['stderr'] | default('')) is search("PY313_NO_ALT")
+    - pgedge_alternate_python | default('') == ''
+    - (pkg_manager['stdout'] | default('')) in ['dnf', 'yum']
+
+- name: Install Python 3.12 for pgedge when default is 3.13 (openSUSE/SLES, zypper)
+  become: yes
+  package:
+    name:
+      - python312
+      - python3.12
+    state: present
+  register: pgedge_install_python_zypper
+  ignore_errors: yes
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['rc'] | default(0)) != 0
+    - (pgedge_python_detect_early['stderr'] | default('')) is search("PY313_NO_ALT")
+    - pgedge_alternate_python | default('') == ''
+    - (pkg_manager['stdout'] | default('')) == 'zypper'
+
+# Resolve path setelah install (atau cek lagi): jalankan sebagai pgedge agar sesuai lingkungan node
+- name: Resolve path to supported Python after install or when alternate still empty (as pgedge)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    PATH="/usr/bin:/usr/local/bin:$PATH" command -v python3.12 2>/dev/null || \
+    PATH="/usr/bin:/usr/local/bin:$PATH" command -v python3.11 2>/dev/null || \
+    PATH="/usr/bin:/usr/local/bin:$PATH" command -v python3.10 2>/dev/null || true
+  register: pgedge_python312_path_early
+  changed_when: false
+  when:
+    - install_software | default(true)
+    - pgedge_alternate_python | default('') == ''
+
+- name: Set pgedge alternate Python from resolved path (sesuai kebutuhan node)
+  set_fact:
+    pgedge_alternate_python: "{{ (pgedge_python312_path_early | default({})).get('stdout', '') | trim }}"
+  when:
+    - install_software | default(true)
+    - pgedge_python312_path_early is defined
+    - ((pgedge_python312_path_early | default({})).get('stdout', '') | trim | length) > 0
+
+- name: Fail when Python 3.13 and no alternate (cek node & install sudah dicoba)
+  fail:
+    msg: >
+      pgedge membutuhkan Python 3.10/3.11/3.12 (tidak 3.13). Sistem sudah: (1) cek Python yang ada di node,
+      (2) coba install otomatis untuk Debian/Ubuntu (apt) dan RHEL/CentOS/Fedora (dnf/yum). Alternatif belum tersedia.
+      Solusi: Di node, install salah satu lalu jalankan ulang playbook. Debian/Ubuntu: sudo apt update && sudo apt install -y python3.12 python3.12-venv.
+      RHEL/Fedora: sudo dnf install -y python3.12 (atau python3.11). openSUSE: sudo zypper in python312.
+  when:
+    - install_software | default(true)
+    - pgedge_python_detect_early is defined
+    - (pgedge_python_detect_early['rc'] | default(0)) != 0
+    - (pgedge_python_detect_early['stderr'] | default('')) is search("PY313_NO_ALT")
+    - pgedge_alternate_python | default('') == ''
+
+# Pastikan Python 3.12/3.11 terpasang di node: cek di node, kalau belum ada langsung install (apt/dnf/yum/zypper)
+- name: Ensure Python 3.12 or 3.11 installed for pgedge (detect pkg manager on node and install)
+  become: yes
+  shell: |
+    set -e
+    need_install=""
+    for py in python3.12 python3.11 python3.10; do
+      for d in /usr/bin /usr/local/bin; do
+        [ -x "$d/$py" ] && echo "Already found: $d/$py" && exit 0
+      done
+    done
+    echo "No supported Python found, installing..."
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq && apt-get install -y python3.12 python3.12-venv python3.12-dev 2>/dev/null || \
+      apt-get install -y python3.11 python3.11-venv 2>/dev/null || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y python3.12 python3.11 2>/dev/null || true
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y python3.12 python3.11 2>/dev/null || true
+    elif command -v zypper >/dev/null 2>&1; then
+      zypper -n install python312 python3.12 2>/dev/null || zypper -n install python311 2>/dev/null || true
+    else
+      echo "No supported package manager (apt/dnf/yum/zypper)" && exit 1
+    fi
+    for py in python3.12 python3.11 python3.10; do
+      for d in /usr/bin /usr/local/bin; do
+        [ -x "$d/$py" ] && echo "Installed: $d/$py" && exit 0
+      done
+    done
+    echo "Install attempted but no python3.12/3.11/3.10 found after install"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: pgedge_ensure_python_raw
+  failed_when: false
+  changed_when: pgedge_ensure_python_raw.rc == 0
+  when: install_software | default(true)
+
+- name: Fail if Python still not available after install attempt
+  fail:
+    msg: >
+      Python 3.10/3.11/3.12 tidak ditemukan setelah percobaan install otomatis (apt/dnf/yum/zypper).
+      Mungkin repo tidak menyediakan paket. Di node jalankan: sudo apt update && sudo apt install -y python3.12 python3.12-venv
+      atau tambah PPA/deadsnakes untuk Ubuntu lama.
+  when:
+    - install_software | default(true)
+    - pgedge_ensure_python_raw is defined
+    - pgedge_ensure_python_raw.rc != 0
+
+# Symlink approach (Solusi 1): buat .python_wrapper di pgedge_home agar python3 mengarah ke 3.12/3.11/3.10
+- name: Resolve supported Python path for symlink (aggressive detection)
+  become: yes
+  shell: |
+    set -e
+    
+    # First check if we already have it from previous tasks
+    ALT="{{ pgedge_alternate_python | default('') | trim }}"
+    if [ -n "$ALT" ] && [ -x "$ALT" ]; then
+      echo "$ALT"
+      exit 0
+    fi
+    
+    # Force shell to rehash PATH
+    hash -r 2>/dev/null || true
+    
+    # Try multiple methods to find Python
+    FOUND=""
+    
+    # Method 1: Direct command -v with explicit PATH
+    for py in python3.12 python3.11 python3.10; do
+      FOUND=$(PATH="/usr/bin:/usr/local/bin:/bin:$PATH" command -v $py 2>/dev/null || true)
+      if [ -n "$FOUND" ] && [ -x "$FOUND" ]; then
+        echo "$FOUND"
+        exit 0
+      fi
+    done
+    
+    # Method 2: which command
+    for py in python3.12 python3.11 python3.10; do
+      FOUND=$(PATH="/usr/bin:/usr/local/bin:/bin:$PATH" which $py 2>/dev/null || true)
+      if [ -n "$FOUND" ] && [ -x "$FOUND" ]; then
+        echo "$FOUND"
+        exit 0
+      fi
+    done
+    
+    # Method 3: Direct filesystem search
+    for py in python3.12 python3.11 python3.10; do
+      for dir in /usr/bin /usr/local/bin /bin; do
+        if [ -x "$dir/$py" ]; then
+          echo "$dir/$py"
+          exit 0
+        fi
+      done
+    done
+    
+    # Method 4: Find command (last resort)
+    FOUND=$(find /usr/bin /usr/local/bin /bin -name "python3.12" -o -name "python3.11" -o -name "python3.10" 2>/dev/null | head -1 || true)
+    if [ -n "$FOUND" ] && [ -x "$FOUND" ]; then
+      echo "$FOUND"
+      exit 0
+    fi
+    
+    # Return empty if nothing found
+    echo ""
+  register: pgedge_python_for_symlink
+  changed_when: false
+  when: install_software | default(true)
+
+
+
+- name: Create Python symlink wrapper for pgedge (.python_wrapper)
+  become: yes
+  shell: |
+    FOUND="{{ (pgedge_python_for_symlink.stdout | default('')) | trim }}"
+    if [ -z "$FOUND" ] || [ ! -x "$FOUND" ]; then
+      echo "ERROR: No supported Python (3.10/3.11/3.12) found. Install e.g. python3.12 then re-run playbook."
+      exit 1
+    fi
+    WRAPPER_DIR="{{ pgedge_home }}/.python_wrapper"
+    mkdir -p "$WRAPPER_DIR"
+    ln -sf "$FOUND" "$WRAPPER_DIR/python3"
+    ln -sf "$FOUND" "$WRAPPER_DIR/python"
+    chown -R pgedge:pgedge "$WRAPPER_DIR"
+    echo "Created $WRAPPER_DIR/python3 -> $FOUND"
+  args:
+    executable: /bin/bash
+  when:
+    - install_software | default(true)
+    - pgedge_python_for_symlink is defined
+    - (pgedge_python_for_symlink.stdout | default('') | trim | length) > 0
+
+- name: Fail when no supported Python for pgedge symlink
+  fail:
+    msg: >
+      Tidak ada Python 3.10/3.11/3.12 di node untuk pgedge. Install salah satu lalu re-run.
+      Debian/Ubuntu: sudo apt install -y python3.12 python3.12-venv. RHEL/Fedora: sudo dnf install -y python3.12.
+  when:
+    - install_software | default(true)
+    - pgedge_python_for_symlink is defined
+    - (pgedge_python_for_symlink.stdout | default('') | trim | length) == 0
+
+- name: Install pgedge CLI
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  environment:
+    PATH: "{{ pgedge_home }}/.python_wrapper:/usr/bin:/usr/local/bin:/bin"
+    PYTHON: "{{ pgedge_alternate_python | default(pgedge_python_for_symlink.stdout | default('') | trim) }}"
+  shell: |
+    cd {{ pgedge_home }}
+    echo "Using Python: $(python3 --version 2>&1) for pgedge CLI install"
+    python3 install.py
+  args:
+    creates: "{{ pgedge_home }}/pgedge/pgedge"
+  when: install_software | default(true)
+
+- name: Verify pgedge installation
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    ls -la {{ pgedge_home }}/
+    ls -la {{ pgedge_home }}/pgedge/ 2>/dev/null || echo "pgedge directory not found"
+    {{ pgedge_home }}/pgedge/pgedge --version 2>/dev/null || echo "pgedge binary not found or not executable"
+  register: pgedge_verify
+  changed_when: false
+  ignore_errors: yes
+
+- name: Display pgedge installation status
+  debug:
+    msg: "{{ pgedge_verify.stdout_lines }}"
+  when: (pgedge_verify['stdout_lines'] | default([])) | length > 0
+
+- name: Update pgedge to get latest packages
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    cd {{ pgedge_home }}
+    ./pgedge/pgedge update 2>/dev/null || echo "Update command not available or failed"
+  changed_when: false
+  ignore_errors: yes
+  when: install_software | default(true)
+
+- name: List available pgedge components
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    cd {{ pgedge_home }}
+    ./pgedge/pgedge list --available 2>/dev/null || ./pgedge/pgedge list 2>/dev/null | head -30 || echo "Cannot list available components"
+  register: pgedge_components
+  changed_when: false
+  ignore_errors: yes
+
+- name: Display available pgedge components
+  debug:
+    msg: "{{ pgedge_components.stdout_lines }}"
+  when: pgedge_components.stdout_lines is defined
+
+- name: Determine PostgreSQL component name
+  set_fact:
+    # pgedge uses format like 'pg16' or 'pg17'
+    pg_component: "pg{{ postgresql_version }}"
+
+- name: Display PostgreSQL component to install
+  debug:
+    msg: "Will install PostgreSQL component: {{ pg_component }} (requested version: {{ postgresql_version }})"
+
+- name: Install PostgreSQL component with pgedge
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  environment:
+    PATH: "{{ pgedge_home }}/.python_wrapper:{{ pgedge_home }}/pgedge:/usr/bin:/usr/local/bin:/bin"
+    PYTHON: "{{ pgedge_alternate_python | default(pgedge_python_for_symlink.stdout | default('') | trim) }}"
+    PYTHON3: "{{ pgedge_alternate_python | default(pgedge_python_for_symlink.stdout | default('') | trim) }}"
+  shell: |
+    set -e
+    cd {{ pgedge_home }}
+    export PATH="{{ pgedge_home }}/.python_wrapper:{{ pgedge_home }}/pgedge:$PATH"
+    
+    # Robust: cari Python 3.12/3.11/3.10 (symlink approach), cek /usr/bin dan /usr/local/bin
+    SUPPORTED_PY=""
+    for py_ver in python3.12 python3.11 python3.10; do
+      if PATH="/usr/bin:/usr/local/bin:$PATH" command -v $py_ver >/dev/null 2>&1; then
+        SUPPORTED_PY=$(PATH="/usr/bin:/usr/local/bin:$PATH" command -v $py_ver)
+        echo "Found supported Python: $($SUPPORTED_PY --version 2>&1)"
+        break
+      fi
+    done
+    
+    if [ -z "$SUPPORTED_PY" ]; then
+      echo "ERROR: No supported Python (3.10/3.11/3.12) found. Install e.g. python3.12 then re-run playbook."
+      exit 1
+    fi
+    
+    # Pastikan .python_wrapper pakai symlink (reliable)
+    WRAPPER_DIR="{{ pgedge_home }}/.python_wrapper"
+    mkdir -p "$WRAPPER_DIR"
+    ln -sf "$SUPPORTED_PY" "$WRAPPER_DIR/python3"
+    ln -sf "$SUPPORTED_PY" "$WRAPPER_DIR/python"
+    export PATH="$WRAPPER_DIR:$PATH"
+    export PYTHON="$SUPPORTED_PY"
+    export PYTHON3="$SUPPORTED_PY"
+    echo "Active Python: $(which python3) -> $(python3 --version 2>&1)"
+    
+    if ./pgedge/pgedge list 2>/dev/null | grep -q "{{ pg_component }}.*Enabled"; then
+      echo "{{ pg_component }} is already installed and enabled"
+    else
+      echo "Installing {{ pg_component }}..."
+      ./pgedge/pgedge install {{ pg_component }} || \
+      ./pgedge/pgedge install pg17 || \
+      ./pgedge/pgedge install pg16 || \
+      ./pgedge/pgedge install pg15
+    fi
+    
+    ./pgedge/pgedge list
+  args:
+    executable: /bin/bash
+  when: install_software | default(true)
+  register: pgedge_install
+
+- name: Display pgedge install result
+  debug:
+    msg: "{{ pgedge_install.stdout_lines | default([]) }}"
+  when: pgedge_install is defined
+
+- name: Find pgedge bin directory (flexible scan)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    cd {{ pgedge_home }}
+    # Fixed candidates first (requested version, then pg17, pg16, pg15)
+    for dir in "{{ pgedge_home }}/pgedge/{{ pg_component }}/bin" "{{ pgedge_home }}/{{ pg_component }}/bin" "{{ pgedge_home }}/pgedge/pg17/bin" "{{ pgedge_home }}/pgedge/pg16/bin" "{{ pgedge_home }}/pgedge/pg15/bin"; do
+      if [ -x "$dir/initdb" ]; then
+        echo "$dir"
+        exit 0
+      fi
+    done
+    # Scan any pg*/bin under pgedge (flexible for different layouts)
+    for base in "{{ pgedge_home }}/pgedge" "{{ pgedge_home }}/pgedge/pgedge" "{{ pgedge_home }}"; do
+      for d in "$base"/pg*/bin; do
+        [ -d "$d" ] || continue
+        [ -x "$d/initdb" ] 2>/dev/null || continue
+        echo "$d"
+        exit 0
+      done
+    done
+    # Try to find via pgedge info
+    BIN=$(./pgedge/pgedge info {{ pg_component }} 2>/dev/null | grep -i "home" | awk '{print $NF"/bin"}')
+    if [ -n "$BIN" ] && [ -x "$BIN/initdb" ]; then
+      echo "$BIN"
+      exit 0
+    fi
+    # Return empty so we can fail with clear message
+    exit 0
+  register: pg_bin_dir
+  changed_when: false
+  when: install_software | default(true)
+
+- name: Fail when PostgreSQL bin directory not found (install likely failed)
+  fail:
+    msg: >
+      PostgreSQL bin directory not found after pgedge install. Component pg{{ postgresql_version }} (and fallbacks pg17/pg16/pg15) may have failed to install.
+      Check: Python 3.10/3.11/3.12 required (not 3.13). On Debian/Ubuntu: sudo apt install -y python3.12 python3.12-venv.
+      Ensure outbound HTTPS to pgedge repo (or set pgedge_repo_base_url to an internal mirror). Re-run with force_clean_install if needed.
+  when:
+    - install_software | default(true)
+    - pg_bin_dir is defined
+    - (pg_bin_dir.stdout | trim | length) == 0
+
+- name: Display PostgreSQL bin directory
+  debug:
+    msg: "PostgreSQL bin directory: {{ pg_bin_dir.stdout | trim }}"
+  when: install_software | default(true) and (pg_bin_dir['stdout'] | default('') | trim | length) > 0
+
+- name: Set pgedge data directory for initialization
+  set_fact:
+    # Use data_directory from form input, fallback to default
+    pgedge_init_data_dir: "{{ data_directory | default('/var/lib/postgresql/' + postgresql_version + '/main') }}"
+  when: install_software | default(true)
+
+- name: Display data directory configuration
+  debug:
+    msg: 
+      - "Data directory from form: {{ data_directory | default('NOT SET') }}"
+      - "Using data directory: {{ pgedge_init_data_dir }}"
+  when: install_software | default(true)
+
+- name: Create data directory parent folders
+  become: yes
+  file:
+    path: "{{ pgedge_init_data_dir | dirname }}"
+    state: directory
+    owner: pgedge
+    group: postgres
+    mode: '0755'
+  when: install_software | default(true)
+
+- name: Create PostgreSQL data directory
+  become: yes
+  file:
+    path: "{{ pgedge_init_data_dir }}"
+    state: directory
+    owner: pgedge
+    group: postgres
+    mode: '0700'
+  when: install_software | default(true)
+
+- name: Check if PostgreSQL is already initialized
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  stat:
+    path: "{{ pgedge_init_data_dir }}/PG_VERSION"
+  register: pg_version_file
+  when: install_software | default(true)
+
+- name: Initialize PostgreSQL database with initdb
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    cd {{ pgedge_home }}
+    export PATH="{{ pg_bin_dir.stdout | trim }}:$PATH"
+    export PGDATA="{{ pgedge_init_data_dir }}"
+    
+    # Create password file for non-interactive init
+    echo '{{ postgres_password }}' > /tmp/pgpass.txt
+    chmod 600 /tmp/pgpass.txt
+    
+    # Initialize the database
+    echo "Initializing PostgreSQL at {{ pgedge_init_data_dir }}..."
+    {{ pg_bin_dir.stdout | trim }}/initdb \
+      -D {{ pgedge_init_data_dir }} \
+      -U {{ postgres_user }} \
+      --pwfile=/tmp/pgpass.txt \
+      --encoding=UTF8 \
+      --locale=en_US.UTF-8 \
+      --auth-local=trust \
+      --auth-host=md5 2>&1 || \
+    {{ pg_bin_dir.stdout | trim }}/initdb \
+      -D {{ pgedge_init_data_dir }} \
+      -U {{ postgres_user }} \
+      --pwfile=/tmp/pgpass.txt \
+      --encoding=UTF8 \
+      --auth-local=trust \
+      --auth-host=md5 2>&1
+    
+    # Clean up password file
+    rm -f /tmp/pgpass.txt
+    
+    # Verify initialization
+    if [ -f "{{ pgedge_init_data_dir }}/PG_VERSION" ]; then
+      echo "PostgreSQL initialized successfully!"
+      cat "{{ pgedge_init_data_dir }}/PG_VERSION"
+    else
+      echo "ERROR: PostgreSQL initialization failed!"
+      exit 1
+    fi
+  when: 
+    - install_software | default(true)
+    - not pg_version_file.stat.exists | default(false)
+  register: pg_init_result
+
+- name: Display PostgreSQL initialization result
+  debug:
+    msg: "{{ pg_init_result.stdout_lines | default(['Already initialized']) }}"
+  when: install_software | default(true)
+
+# ============================================
+# DETECT PGEDGE DATA AND CONFIG DIRECTORIES
+# ============================================
+- name: Find pgedge PostgreSQL directories (data and config)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    cd {{ pgedge_home }}
+    
+    # Initialize variables
+    DATA_DIR=""
+    CONF_DIR=""
+    
+    # Method 1: Try to get from running PostgreSQL via SHOW commands
+    if {{ pg_bin_dir.stdout | trim }}/pg_isready -p {{ postgresql_port }} -h /var/run/postgresql 2>/dev/null; then
+      export PGPASSWORD="{{ postgres_password }}"
+      DATA_DIR=$({{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -t -c "SHOW data_directory;" 2>/dev/null | tr -d ' ' || true)
+      CONF_DIR=$({{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -t -c "SHOW config_file;" 2>/dev/null | xargs dirname 2>/dev/null || true)
+    fi
+    
+    # Method 2: Try pgedge info command
+    if [ -z "$DATA_DIR" ] || [ ! -d "$DATA_DIR" ]; then
+      DATA_DIR=$(./pgedge/pgedge info {{ pg_component }} 2>/dev/null | grep -iE "data|datadir" | awk '{print $NF}' | head -1 || true)
+    fi
+    
+    # Method 3: Search common pgedge locations
+    if [ -z "$DATA_DIR" ] || [ ! -d "$DATA_DIR" ]; then
+      for dir in \
+        "{{ pgedge_home }}/data/{{ pg_component }}" \
+        "{{ pgedge_home }}/data" \
+        "{{ pgedge_home }}/{{ pg_component }}/data" \
+        "{{ pgedge_home }}/pg{{ postgresql_version }}/data" \
+        "/var/lib/postgresql/{{ postgresql_version }}/main" \
+        "/var/lib/pgsql/{{ postgresql_version }}/data"; do
+        if [ -f "$dir/PG_VERSION" ] || [ -f "$dir/postgresql.conf" ]; then
+          DATA_DIR="$dir"
+          break
+        fi
+      done
+    fi
+    
+    # Method 4: Check symlinks
+    if [ -z "$DATA_DIR" ] || [ ! -d "$DATA_DIR" ]; then
+      if [ -L "{{ pgedge_home }}/data" ]; then
+        DATA_DIR=$(readlink -f "{{ pgedge_home }}/data")
+      fi
+    fi
+    
+    # Find config directory (might be different from data directory)
+    # Common config locations on Debian/Ubuntu
+    if [ -z "$CONF_DIR" ] || [ ! -d "$CONF_DIR" ]; then
+      for conf_dir in \
+        "$DATA_DIR" \
+        "/etc/postgresql/{{ postgresql_version }}/main" \
+        "{{ pgedge_home }}/data/{{ pg_component }}" \
+        "{{ pgedge_home }}/{{ pg_component }}/etc" \
+        "{{ pgedge_home }}/etc"; do
+        if [ -f "$conf_dir/postgresql.conf" ]; then
+          CONF_DIR="$conf_dir"
+          break
+        fi
+      done
+    fi
+    
+    # Default fallback
+    if [ -z "$DATA_DIR" ]; then
+      DATA_DIR="{{ pgedge_home }}/data/{{ pg_component }}"
+    fi
+    if [ -z "$CONF_DIR" ]; then
+      CONF_DIR="$DATA_DIR"
+    fi
+    
+    echo "DATA_DIR=$DATA_DIR"
+    echo "CONF_DIR=$CONF_DIR"
+  register: pgedge_dirs_result
+  changed_when: false
+  when: install_software | default(true)
+
+- name: Display detected directories
+  debug:
+    msg: "{{ pgedge_dirs_result.stdout_lines | default(['NOT FOUND']) }}"
+  when: install_software | default(true)
+
+- name: Set pgedge directory facts
+  set_fact:
+    # Use the init data directory we created, or fall back to detection
+    pgedge_data_directory: "{{ pgedge_init_data_dir if (pgedge_init_data_dir is defined) else (pgedge_dirs_result.stdout_lines | select('match', '^DATA_DIR=') | first | default('DATA_DIR=' + pgedge_home + '/data/' + pg_component)).split('=')[1] }}"
+    pgedge_conf_directory: "{{ pgedge_init_data_dir if (pgedge_init_data_dir is defined) else (pgedge_dirs_result.stdout_lines | select('match', '^CONF_DIR=') | first | default('CONF_DIR=' + pgedge_home + '/data/' + pg_component)).split('=')[1] }}"
+  when: install_software | default(true)
+
+- name: Display final directory paths
+  debug:
+    msg: |
+      Data directory: {{ pgedge_data_directory }}
+      Config directory: {{ pgedge_conf_directory }}
+  when: install_software | default(true)
+
+- name: Verify config files exist
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  stat:
+    path: "{{ item }}"
+  register: config_files_check
+  loop:
+    - "{{ pgedge_conf_directory }}/postgresql.conf"
+    - "{{ pgedge_conf_directory }}/pg_hba.conf"
+    - "{{ pgedge_data_directory }}/postgresql.conf"
+    - "{{ pgedge_data_directory }}/pg_hba.conf"
+  when: install_software | default(true)
+  ignore_errors: yes
+
+- name: Determine actual config location
+  set_fact:
+    pgedge_config_path: >-
+      {% if config_files_check.results[0].stat.exists | default(false) %}
+      {{ pgedge_conf_directory }}
+      {% elif config_files_check.results[2].stat.exists | default(false) %}
+      {{ pgedge_data_directory }}
+      {% else %}
+      {{ pgedge_conf_directory }}
+      {% endif %}
+  when: install_software | default(true)
+
+- name: Display actual config path
+  debug:
+    msg: "Using config path: {{ pgedge_config_path | trim }}"
+  when: install_software | default(true)
+
+- name: Set final config check result
+  set_fact:
+    pgedge_conf_check:
+      stat:
+        exists: "{{ (config_files_check.results[0].stat.exists | default(false)) or (config_files_check.results[2].stat.exists | default(false)) }}"
+  when: install_software | default(true)
+
+# ============================================
+# CONFIGURE MASTER-MASTER REPLICATION
+# ============================================
+- name: Configure pg_hba.conf with all required entries
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  blockinfile:
+    path: "{{ pgedge_config_path | trim }}/pg_hba.conf"
+    marker: "# {mark} ANSIBLE MANAGED - PGEDGE REPLICATION"
+    block: |
+      # Replication connections from all master nodes
+      host    replication     {{ replication_user }}      0.0.0.0/0               md5
+      host    replication     {{ postgres_user }}         0.0.0.0/0               md5
+      host    replication     all                         0.0.0.0/0               md5
+      # Database connections from all networks
+      host    all             all                         0.0.0.0/0               md5
+      # Local trust for pgedge user
+      local   all             all                                                 trust
+      host    all             all                         127.0.0.1/32            trust
+      host    all             all                         ::1/128                 trust
+    insertafter: "# IPv4 local connections"
+  when: 
+    - install_software | default(true)
+    - pgedge_conf_check.stat.exists | default(false)
+
+- name: Create standard PostgreSQL socket directory
+  become: yes
+  file:
+    path: /var/run/postgresql
+    state: directory
+    owner: pgedge
+    group: pgedge
+    mode: '0755'
+  when: install_software | default(true)
+
+- name: Size PostgreSQL shared_buffers from free RAM on this node
+  ansible.builtin.include_tasks: ../../postgresql_patroni/tasks/memory.yml
+  when:
+    - install_software | default(true)
+    - pgedge_conf_check.stat.exists | default(false)
+
+- name: Configure postgresql.conf for replication
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  lineinfile:
+    path: "{{ pgedge_config_path | trim }}/postgresql.conf"
+    regexp: "^{{ item.key }}"
+    line: "{{ item.key }} = {{ item.value }}"
+    backup: yes
+  loop:
+    - { key: "wal_level", value: "logical" }
+    - { key: "max_replication_slots", value: "10" }
+    - { key: "max_wal_senders", value: "10" }
+    - { key: "max_connections", value: "200" }
+    - { key: "shared_buffers", value: "{{ postgresql_shared_buffers | default('256MB') }}" }
+    - { key: "effective_cache_size", value: "{{ postgresql_effective_cache_size | default('1GB') }}" }
+    - { key: "maintenance_work_mem", value: "{{ postgresql_maintenance_work_mem | default('64MB') }}" }
+    - { key: "listen_addresses", value: "'*'" }
+    - { key: "unix_socket_directories", value: "'/var/run/postgresql'" }
+    - { key: "hot_standby", value: "off" }
+    - { key: "hot_standby_feedback", value: "off" }
+  when: 
+    - install_software | default(true)
+    - pgedge_conf_check.stat.exists | default(false)
+
+- name: Set shared_preload_libraries for pg_stat_statements when extension selected
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  lineinfile:
+    path: "{{ pgedge_config_path | trim }}/postgresql.conf"
+    regexp: "^shared_preload_libraries"
+    line: "shared_preload_libraries = 'pg_stat_statements'"
+    backup: yes
+  when:
+    - install_software | default(true)
+    - pgedge_conf_check.stat.exists | default(false)
+    - "'pg_stat_statements' in (extensions | default([]))"
+
+# ============================================
+# START POSTGRESQL SERVICE (MUST BE BEFORE REPLICATION USER CREATION)
+# ============================================
+- name: Remove any recovery configuration files (ensure read-write mode)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ pgedge_data_directory }}/recovery.conf"
+    - "{{ pgedge_data_directory }}/recovery.signal"
+    - "{{ pgedge_data_directory }}/standby.signal"
+  ignore_errors: yes
+  when: 
+    - install_software | default(true)
+    - pgedge_data_directory is defined
+
+- name: Start PostgreSQL service with pg_ctl (before replication user creation)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    cd {{ pgedge_home }}
+    export PATH="{{ pg_bin_dir.stdout | trim }}:{{ pgedge_home }}/pgedge:$PATH"
+    export PGDATA="{{ pgedge_init_data_dir }}"
+    
+    # Stop any existing PostgreSQL first
+    echo "Stopping any existing PostgreSQL..."
+    {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} stop -m fast 2>&1 || true
+    sleep 2
+    
+    # Start PostgreSQL using pg_ctl
+    echo "Starting PostgreSQL at {{ pgedge_init_data_dir }}..."
+    {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} -l {{ pgedge_init_data_dir }}/logfile -o "-p {{ postgresql_port }}" start
+    
+    # Wait a moment for startup
+    sleep 5
+    
+    # Check if running
+    echo ""
+    echo "=== PostgreSQL Status ==="
+    {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} status || true
+    
+    # Check if listening on port
+    echo ""
+    echo "=== Port check ==="
+    netstat -tlnp 2>/dev/null | grep ":{{ postgresql_port }}" || ss -tlnp | grep ":{{ postgresql_port }}" || echo "Port {{ postgresql_port }} not listening"
+  register: pg_start_first_result
+  when: install_software | default(true)
+
+- name: Wait for PostgreSQL to be ready (before replication user creation)
+  become: yes
+  wait_for:
+    port: "{{ postgresql_port }}"
+    host: "127.0.0.1"
+    delay: 5
+    timeout: 120
+  when: install_software | default(true)
+  register: pg_wait_first_result
+
+- name: Verify PostgreSQL is running (before replication user creation)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT 'PostgreSQL is ready!' as status;" 2>&1 ||
+    {{ pg_bin_dir.stdout | trim }}/psql -h 127.0.0.1 -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT 'PostgreSQL is ready!' as status;" 2>&1
+  args:
+    executable: /bin/bash
+  register: pg_ready_check
+  when: install_software | default(true)
+
+- name: Display PostgreSQL ready check
+  debug:
+    msg: "{{ pg_ready_check.stdout | default('Could not verify PostgreSQL') }}"
+  when: install_software | default(true)
+
+# ============================================
+# INSTALL SYSTEMD SERVICE (so PostgreSQL survives reboot and shows in systemctl)
+# Supported when ansible_service_mgr == 'systemd' (Debian, Ubuntu, RHEL, CentOS, Fedora, openSUSE, SLES).
+# On other init systems PostgreSQL stays running from pg_ctl until reboot.
+# ============================================
+- name: Deploy pgedge systemd unit
+  become: yes
+  template:
+    src: pgedge.service.j2
+    dest: /etc/systemd/system/pgedge.service
+    mode: '0644'
+  when:
+    - install_software | default(true)
+    - ansible_service_mgr | default('') == 'systemd'
+
+- name: Reload systemd and enable pgedge service
+  become: yes
+  systemd:
+    daemon_reload: yes
+    name: pgedge
+    enabled: yes
+  when:
+    - install_software | default(true)
+    - ansible_service_mgr | default('') == 'systemd'
+
+- name: Hand over to systemd (stop pg_ctl process, start via systemd)
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} stop -m fast 2>/dev/null || true
+    sleep 2
+  when:
+    - install_software | default(true)
+    - ansible_service_mgr | default('') == 'systemd'
+
+- name: Start pgedge service via systemd
+  become: yes
+  systemd:
+    name: pgedge
+    state: started
+  when:
+    - install_software | default(true)
+    - ansible_service_mgr | default('') == 'systemd'
+
+- name: Wait for PostgreSQL to be ready after systemd start
+  become: yes
+  wait_for:
+    port: "{{ postgresql_port }}"
+    host: "127.0.0.1"
+    delay: 3
+    timeout: 60
+  when:
+    - install_software | default(true)
+    - ansible_service_mgr | default('') == 'systemd'
+
+- name: Note when systemd is not used (PostgreSQL running via pg_ctl only)
+  debug:
+    msg: "Init system is {{ ansible_service_mgr | default('unknown') }} (not systemd). pgedge.service not installed; PostgreSQL was started with pg_ctl and will not auto-start after reboot."
+  when:
+    - install_software | default(true)
+    - ansible_service_mgr | default('') != 'systemd'
+
+# ============================================
+# CREATE REPLICATION USER (NOW POSTGRESQL IS RUNNING)
+# ============================================
+- name: Create replication user with all necessary privileges
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    
+    echo "=== Creating replication user: {{ replication_user }} ==="
+    
+    # Create user if not exists
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres <<EOF
+    DO \$\$
+    BEGIN
+      IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '{{ replication_user }}') THEN
+        CREATE ROLE {{ replication_user }} WITH REPLICATION LOGIN PASSWORD '{{ replication_password }}';
+        RAISE NOTICE 'User {{ replication_user }} created';
+      ELSE
+        ALTER ROLE {{ replication_user }} WITH REPLICATION LOGIN PASSWORD '{{ replication_password }}';
+        RAISE NOTICE 'User {{ replication_user }} already exists, password updated';
+      END IF;
+    END
+    \$\$;
+    
+    -- Grant necessary privileges for Spock replication
+    GRANT ALL ON DATABASE postgres TO {{ replication_user }};
+    GRANT ALL ON SCHEMA public TO {{ replication_user }};
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO {{ replication_user }};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {{ replication_user }};
+    -- Note: Spock schema permissions are granted AFTER Spock extension is created
+    EOF
+    
+    echo "=== Verifying replication user ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT usename, userepl FROM pg_user WHERE usename = '{{ replication_user }}';"
+  args:
+    executable: /bin/bash
+  when: install_software | default(true)
+  register: repl_user_result
+
+- name: Display replication user result
+  debug:
+    msg: "{{ repl_user_result.stdout_lines | default([]) }}"
+  when: repl_user_result is defined
+
+- name: Setup logical replication slots for master-master
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    {% for node in pgedge_master_nodes %}
+    {% if node != ansible_host %}
+    SLOT_NAME="replication_slot_{{ node | replace('.', '_') }}"
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT pg_create_logical_replication_slot(${SLOT_NAME}, pgoutput);" 2>&1 || true
+    {% endif %}
+    {% endfor %}
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  ignore_errors: yes
+
+# ============================================
+# VERIFY POSTGRESQL IS STILL RUNNING (PostgreSQL was started earlier)
+# ============================================
+- name: Verify PostgreSQL is still running after replication setup
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT 'PostgreSQL is running!' as status;" 2>&1 ||
+    {{ pg_bin_dir.stdout | trim }}/psql -h 127.0.0.1 -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT 'PostgreSQL is running!' as status;" 2>&1
+  args:
+    executable: /bin/bash
+  register: pg_verify_check
+  changed_when: false
+  when: install_software | default(true)
+  ignore_errors: yes
+
+- name: Display PostgreSQL verification
+  debug:
+    msg: "{{ pg_verify_check.stdout | default('Could not verify PostgreSQL') }}"
+  when: install_software | default(true)
+
+# ============================================
+# POSTGRESQL EXTENSIONS (from provisioning form)
+# ============================================
+# Create extensions so they are available when selected (e.g. pg_stat_statements for Query Performance Insights).
+- name: Install PostgreSQL extensions
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    {% for ext in extensions | default([]) %}
+    echo "Installing extension: {{ ext }}"
+    {% if '-' in ext %}
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c 'CREATE EXTENSION IF NOT EXISTS "{{ ext }}";' 2>&1 || echo "Failed to install {{ ext }} (may already exist or not available)"
+    {% else %}
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "CREATE EXTENSION IF NOT EXISTS {{ ext }};" 2>&1 || echo "Failed to install {{ ext }} (may already exist or not available)"
+    {% endif %}
+    {% endfor %}
+    echo "Extension installation completed"
+  args:
+    executable: /bin/bash
+  register: pgedge_install_extensions
+  changed_when: pgedge_install_extensions.rc == 0
+  failed_when: false
+  when:
+    - install_software | default(true)
+    - extensions | default([]) | length > 0
+    - (pg_bin_dir['stdout'] | default('')) | length > 0
+
+- name: Display extension installation result
+  debug:
+    msg: "{{ pgedge_install_extensions.stdout_lines | default([]) }}"
+  when:
+    - install_software | default(true)
+    - pgedge_install_extensions is defined
+
+# ============================================
+# PROMETHEUS EXPORTERS (node_exporter + postgres_exporter)
+# ============================================
+# Install after PostgreSQL is running so postgres_exporter can connect.
+- name: Install prometheus exporters (node_exporter and postgres_exporter)
+  ansible.builtin.include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: true
+    prometheus_exporter_install_haproxy: false
+    node_exporter_enable_systemd_collector: true
+    node_exporter_systemd_unit_include: "^(node_exporter|prometheus-node-exporter|postgres_exporter|prometheus-postgres-exporter)\\.service$"
+    postgres_exporter_data_source: "{{ postgres_exporter_data_source | default('postgresql://' + postgres_user + ':' + postgres_password + '@127.0.0.1:' + (postgresql_port | string) + '/postgres?sslmode=disable') }}"
+    postgres_exporter_custom_queries: "{{ postgres_exporter_custom_queries | default(true) }}"
+  when:
+    - install_software | default(true)
+    - ansible_facts['system'] != "Darwin"
+  ignore_errors: yes
+
+# ============================================
+# CREATE SYSTEM-WIDE ACCESS FOR POSTGRES USER
+# ============================================
+- name: Create PostgreSQL bin symlinks for system-wide access
+  become: yes
+  file:
+    src: "{{ pg_bin_dir.stdout | trim }}/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: yes
+  loop:
+    - psql
+    - pg_dump
+    - pg_restore
+    - pg_dumpall
+    - pg_basebackup
+    - pg_isready
+    - pg_ctl
+    - createdb
+    - dropdb
+    - createuser
+    - dropuser
+  when: 
+    - install_software | default(true)
+    - (pg_bin_dir['stdout'] | default('')) | length >= 0
+  ignore_errors: yes
+
+- name: Set data directory ownership for postgres user access
+  become: yes
+  file:
+    path: "{{ pgedge_init_data_dir }}"
+    owner: pgedge
+    group: postgres
+    mode: '0750'
+    recurse: no
+  when: install_software | default(true)
+
+- name: Create .pgpass file for postgres user
+  become: yes
+  copy:
+    content: |
+      localhost:{{ postgresql_port }}:*:{{ postgres_user }}:{{ postgres_password }}
+      127.0.0.1:{{ postgresql_port }}:*:{{ postgres_user }}:{{ postgres_password }}
+      /var/run/postgresql:{{ postgresql_port }}:*:{{ postgres_user }}:{{ postgres_password }}
+    dest: /var/lib/postgresql/.pgpass
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  when: install_software | default(true)
+
+- name: Create PostgreSQL environment for postgres user
+  become: yes
+  copy:
+    content: |
+      export PATH="{{ pg_bin_dir.stdout | trim }}:$PATH"
+      export PGDATA="{{ pgedge_init_data_dir }}"
+      export PGHOST=/var/run/postgresql
+      export PGPORT={{ postgresql_port }}
+      export PGUSER={{ postgres_user }}
+    dest: /var/lib/postgresql/.pgsql_profile
+    owner: postgres
+    group: postgres
+    mode: '0644'
+  when: 
+    - install_software | default(true)
+    - (pg_bin_dir['stdout'] | default('')) | length >= 0
+
+- name: Add PostgreSQL environment to postgres user bashrc
+  become: yes
+  lineinfile:
+    path: /var/lib/postgresql/.bashrc
+    line: "source ~/.pgsql_profile"
+    create: yes
+    owner: postgres
+    group: postgres
+  when: install_software | default(true)
+
+# ============================================
+# CONFIGURE SPOCK FOR MASTER-MASTER REPLICATION (MANDATORY)
+# ============================================
+- name: Install Spock extension via pgedge
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  environment:
+    PATH: "{{ pgedge_home }}/.python_wrapper:{{ pgedge_home }}/pgedge:/usr/bin:/usr/local/bin:/bin"
+    PYTHON: "{{ pgedge_alternate_python | default(pgedge_python_for_symlink.stdout | default('') | trim) }}"
+  shell: |
+    cd {{ pgedge_home }}
+    export PATH="{{ pgedge_home }}/.python_wrapper:{{ pgedge_home }}/pgedge:$PATH"
+    SUPPORTED_PY=""
+    for py_ver in python3.12 python3.11 python3.10; do
+      if PATH="/usr/bin:/usr/local/bin:$PATH" command -v $py_ver >/dev/null 2>&1; then
+        SUPPORTED_PY=$(PATH="/usr/bin:/usr/local/bin:$PATH" command -v $py_ver)
+        break
+      fi
+    done
+    if [ -n "$SUPPORTED_PY" ]; then
+      WRAPPER_DIR="{{ pgedge_home }}/.python_wrapper"
+      mkdir -p "$WRAPPER_DIR"
+      ln -sf "$SUPPORTED_PY" "$WRAPPER_DIR/python3"
+      ln -sf "$SUPPORTED_PY" "$WRAPPER_DIR/python"
+      export PATH="$WRAPPER_DIR:$PATH"
+      export PYTHON="$SUPPORTED_PY"
+    fi
+    echo "=== Installing Spock extension ==="
+    ./pgedge/pgedge install spock{{ postgresql_version }}-pg{{ postgresql_version }} 2>&1 || \
+    ./pgedge/pgedge install spock-pg{{ postgresql_version }} 2>&1 || \
+    ./pgedge/pgedge install spock50-pg{{ postgresql_version }} 2>&1 || \
+    ./pgedge/pgedge install spock 2>&1 || \
+    echo "Trying alternative spock installation..."
+    echo "=== Installed components ==="
+    ./pgedge/pgedge list 2>&1 || true
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: spock_install_result
+
+- name: Display Spock installation result
+  debug:
+    msg: "{{ spock_install_result.stdout_lines | default([]) }}"
+  when: 
+    - install_software | default(true)
+    - spock_install_result is defined
+
+- name: Add Spock to shared_preload_libraries
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  lineinfile:
+    path: "{{ pgedge_config_path | trim }}/postgresql.conf"
+    regexp: "^shared_preload_libraries"
+    line: "{{ \"shared_preload_libraries = 'spock,pg_stat_statements'\" if ('pg_stat_statements' in (extensions | default([]))) else \"shared_preload_libraries = 'spock'\" }}"
+    backup: yes
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+
+- name: Configure Spock settings in postgresql.conf
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  lineinfile:
+    path: "{{ pgedge_config_path | trim }}/postgresql.conf"
+    regexp: "^{{ item.key }}"
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - { key: "track_commit_timestamp", value: "on" }
+    - { key: "wal_sender_timeout", value: "60s" }
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+
+- name: Restart PostgreSQL to load Spock
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} restart -m fast
+    sleep 5
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+
+- name: Wait for PostgreSQL to be ready after Spock restart
+  become: yes
+  wait_for:
+    port: "{{ postgresql_port }}"
+    host: "127.0.0.1"
+    delay: 3
+    timeout: 60
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+
+- name: Create Spock extension in postgres database
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    
+    echo "=== Creating Spock extension ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "CREATE EXTENSION IF NOT EXISTS spock CASCADE;"
+    
+    echo "=== Verifying Spock extension ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT extname, extversion FROM pg_extension WHERE extname = 'spock';"
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: spock_ext_result
+
+- name: Display Spock extension result
+  debug:
+    msg: "{{ spock_ext_result.stdout_lines | default([]) }}"
+  when: 
+    - install_software | default(true)
+    - spock_ext_result is defined
+
+- name: Grant Spock schema permissions to replication user
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    
+    echo "=== Granting Spock schema permissions to {{ replication_user }} ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres <<EOF
+    -- Grant Spock schema access (CRITICAL for replication)
+    GRANT USAGE ON SCHEMA spock TO {{ replication_user }};
+    GRANT SELECT ON ALL TABLES IN SCHEMA spock TO {{ replication_user }};
+    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA spock TO {{ replication_user }};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA spock GRANT SELECT ON TABLES TO {{ replication_user }};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA spock GRANT EXECUTE ON FUNCTIONS TO {{ replication_user }};
+    
+    -- Also grant usage on sequences
+    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA spock TO {{ replication_user }};
+    ALTER DEFAULT PRIVILEGES IN SCHEMA spock GRANT USAGE, SELECT ON SEQUENCES TO {{ replication_user }};
+    EOF
+    
+    echo "=== Verifying Spock permissions ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT grantee, privilege_type FROM information_schema.role_table_grants WHERE table_schema = 'spock' AND grantee = '{{ replication_user }}' LIMIT 5;"
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: spock_perm_result
+
+- name: Display Spock permissions result
+  debug:
+    msg: "{{ spock_perm_result.stdout_lines | default([]) }}"
+  when: 
+    - install_software | default(true)
+    - spock_perm_result is defined
+
+- name: Fail if Spock extension not created
+  fail:
+    msg: "Spock extension could not be created. Master-master replication requires Spock. Check if spock was installed correctly."
+  when:
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+    - spock_ext_result is defined
+    - "'spock' not in (spock_ext_result['stdout'] | default(''))"
+
+- name: Create Spock node for this server
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    
+    NODE_NAME="node_{{ ansible_host | replace('.', '_') }}"
+    DSN="host={{ ansible_host }} port={{ postgresql_port }} user={{ replication_user }} password={{ replication_password }} dbname=postgres"
+    
+    echo "=== Creating Spock node: ${NODE_NAME} ==="
+    
+    # Check if node already exists
+    EXISTS=$({{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -t -c "SELECT count(*) FROM spock.node WHERE node_name = '${NODE_NAME}';" 2>/dev/null | tr -d ' ')
+    
+    if [ "$EXISTS" = "0" ] || [ -z "$EXISTS" ]; then
+      {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres <<EOF
+    SELECT spock.node_create(
+      node_name := '${NODE_NAME}',
+      dsn := '${DSN}'
+    );
+    EOF
+    else
+      echo "Node ${NODE_NAME} already exists"
+    fi
+    
+    echo "=== Verifying node ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT * FROM spock.node;"
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: spock_node_result
+  ignore_errors: yes
+
+- name: Display Spock node result
+  debug:
+    msg: "{{ spock_node_result.stdout_lines | default([]) }}"
+  when: 
+    - install_software | default(true)
+    - spock_node_result is defined
+
+- name: Create default replication set
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    
+    echo "=== Creating default replication set ==="
+    
+    # Check if replication set already exists
+    EXISTS=$({{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -t -c "SELECT count(*) FROM spock.replication_set WHERE set_name = 'default';" 2>/dev/null | tr -d ' ')
+    
+    if [ "$EXISTS" = "0" ] || [ -z "$EXISTS" ]; then
+      {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres <<EOF
+    SELECT spock.repset_create(
+      set_name := 'default',
+      replicate_insert := true,
+      replicate_update := true,
+      replicate_delete := true,
+      replicate_truncate := true
+    );
+    EOF
+    else
+      echo "Replication set 'default' already exists"
+    fi
+    
+    echo "=== Verifying replication set ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT * FROM spock.replication_set;"
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: spock_repset_result
+  ignore_errors: yes
+
+- name: Wait for other master nodes to be ready
+  become: yes
+  wait_for:
+    host: "{{ item }}"
+    port: "{{ postgresql_port }}"
+    delay: 5
+    timeout: 120
+  loop: "{{ pgedge_master_nodes | difference([ansible_host | default(inventory_hostname)]) }}"
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  ignore_errors: yes
+
+- name: Test connectivity to other master nodes
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ replication_password }}"
+    
+    {% for node in pgedge_master_nodes %}
+    {% if node != ansible_host %}
+    echo "=== Testing connection to {{ node }} ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h {{ node }} -p {{ postgresql_port }} -U {{ replication_user }} -d postgres -c "SELECT 1 as connected;" 2>&1 || echo "Connection to {{ node }} failed"
+    {% endif %}
+    {% endfor %}
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: connectivity_test
+  ignore_errors: yes
+
+- name: Display connectivity test result
+  debug:
+    msg: "{{ connectivity_test.stdout_lines | default(['No output']) }}"
+  when: connectivity_test is defined
+
+- name: Setup Spock subscriptions to other master nodes
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    
+    {% for node in pgedge_master_nodes %}
+    {% if node != ansible_host %}
+    SUB_NAME="sub_from_{{ node | replace('.', '_') }}"
+    PROVIDER_DSN="host={{ node }} port={{ postgresql_port }} user={{ replication_user }} password={{ replication_password }} dbname=postgres"
+    
+    echo "=== Creating subscription: ${SUB_NAME} ==="
+    
+    # Check if subscription already exists
+    EXISTS=$({{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -t -c "SELECT count(*) FROM spock.subscription WHERE sub_name = '${SUB_NAME}';" 2>/dev/null | tr -d ' ')
+    
+    if [ "$EXISTS" = "0" ] || [ -z "$EXISTS" ]; then
+      # Create subscription with retry
+      for attempt in 1 2 3; do
+        echo "Attempt $attempt to create subscription ${SUB_NAME}..."
+        {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres <<EOF && break
+    SELECT spock.sub_create(
+      subscription_name := '${SUB_NAME}',
+      provider_dsn := '${PROVIDER_DSN}',
+      replication_sets := ARRAY['default'],
+      synchronize_structure := true,
+      synchronize_data := true
+    );
+    EOF
+        echo "Attempt $attempt failed, waiting 10 seconds..."
+        sleep 10
+      done
+    else
+      echo "Subscription ${SUB_NAME} already exists"
+    fi
+    {% endif %}
+    {% endfor %}
+    
+    echo ""
+    echo "=== Verifying subscriptions ==="
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT sub_name, sub_enabled FROM spock.subscription;"
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  register: spock_sub_result
+  ignore_errors: yes
+
+- name: Display Spock subscription result
+  debug:
+    msg: "{{ spock_sub_result.stdout_lines | default([]) }}"
+  when: 
+    - install_software | default(true)
+    - spock_sub_result is defined
+
+# Tambah semua tabel di schema public ke replication set default (agar direplikasi)
+- name: Add all tables in schema public to default replication set
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT spock.repset_add_all_tables('default', ARRAY['public']);" 2>&1 || true
+  args:
+    executable: /bin/bash
+  when:
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+  ignore_errors: yes
+
+- name: Reminder Spock usage (replication only for database postgres; new tables need repset_add_table)
+  debug:
+    msg:
+      - "Spock master-master: hanya database 'postgres' yang direplikasi (bukan database lain seperti idris)."
+      - "Untuk tabel BARU yang dibuat SETELAH provisioning, jalankan di database postgres: SELECT spock.repset_add_table('default', 'nama_tabel');"
+      - "Contoh tes di postgres: CREATE TABLE produk (...); SELECT spock.repset_add_table('default', 'produk'); lalu INSERT di satu node, SELECT di node lain."
+  when:
+    - install_software | default(true)
+    - pgedge_master_nodes | length > 1
+
+- name: Verify all nodes are in read-write mode
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT pg_is_in_recovery();"
+  args:
+    executable: /bin/bash
+  register: recovery_check
+  changed_when: false
+  when: install_software | default(true)
+  ignore_errors: yes
+
+- name: Display recovery status
+  debug:
+    msg: "PostgreSQL recovery status: {{ recovery_check.stdout }} (should be 'f' for read-write mode)"
+  when: install_software | default(true)
+
+- name: Force restart PostgreSQL if in recovery mode
+  become: yes
+  become_user: pgedge
+  become_flags: "-H -S -n"
+  shell: |
+    export PATH="{{ pg_bin_dir.stdout | trim }}:${PATH}"
+    export PGPASSWORD="{{ postgres_password }}"
+    if echo "{{ recovery_check.stdout }}" | grep -q "t"; then
+      echo "Node is in recovery mode, removing recovery files and restarting..."
+      rm -f {{ pgedge_init_data_dir }}/recovery.conf {{ pgedge_init_data_dir }}/recovery.signal {{ pgedge_init_data_dir }}/standby.signal || true
+      {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} stop -m fast 2>&1 || true
+      sleep 2
+      {{ pg_bin_dir.stdout | trim }}/pg_ctl -D {{ pgedge_init_data_dir }} -l {{ pgedge_init_data_dir }}/logfile -o "-p {{ postgresql_port }}" start 2>&1 || true
+      sleep 5
+      {{ pg_bin_dir.stdout | trim }}/psql -h /var/run/postgresql -p {{ postgresql_port }} -U {{ postgres_user }} -d postgres -c "SELECT pg_is_in_recovery();"
+    else
+      echo "Node is already in read-write mode"
+    fi
+  args:
+    executable: /bin/bash
+  when: 
+    - install_software | default(true)
+    - recovery_check.stdout is defined
+    - "'t' in recovery_check.stdout"
+  ignore_errors: yes
+  register: recovery_fix
+
+- name: Display recovery status after fix
+  debug:
+    msg: "PostgreSQL recovery status after fix: {{ (recovery_fix | default({})).get('stdout', '') }}"
+  when: 
+    - install_software | default(true)
+    - recovery_fix is defined
+    - not (recovery_fix | default({})).get('skipped', false)
+

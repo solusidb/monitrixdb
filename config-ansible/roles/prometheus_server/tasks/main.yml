@@ -1,0 +1,217 @@
+---
+- name: Ensure Prometheus service drop-in directory exists
+  become: yes
+  file:
+    path: /etc/systemd/system/prometheus.service.d
+    state: directory
+    mode: '0755'
+
+- name: Create Prometheus override with retention and extra flags
+  become: yes
+  copy:
+    dest: /etc/systemd/system/prometheus.service.d/override.conf
+    mode: '0644'
+    content: |
+      [Service]
+      Environment=PROM_EXTRA_FLAGS=--storage.tsdb.retention.time={{ prometheus_retention_time }} {{ (prometheus_extra_flags | default([])) | join(' ') }}
+  notify: Reload Prometheus service
+
+- name: Ensure Prometheus environment file
+  become: yes
+  copy:
+    dest: /etc/default/prometheus
+    mode: '0644'
+    content: |
+      # Extra flags loaded by systemd override
+      PROM_EXTRA_FLAGS="--storage.tsdb.retention.time={{ prometheus_retention_time }} {{ (prometheus_extra_flags | default([])) | join(' ') }}"
+  notify: Reload Prometheus service
+
+- block:
+    - name: "Ensure prerequisite packages are installed (Debian)"
+      apt:
+        name:
+          - curl
+          - tar
+        state: present
+        update_cache: yes
+      when: 
+        - ansible_os_family | lower == 'debian'
+        - not prometheus_skip_installation | default(false)
+
+    - name: "Ensure prerequisite packages are installed (RedHat)"
+      yum:
+        name:
+          - curl
+          - tar
+        state: present
+      when:
+        - ansible_os_family | lower == 'redhat'
+        - not prometheus_skip_installation | default(false)
+
+    - name: "Create Prometheus system group"
+      group:
+        name: "{{ prometheus_system_group }}"
+        system: yes
+
+    - name: "Create Prometheus system user"
+      user:
+        name: "{{ prometheus_system_user }}"
+        group: "{{ prometheus_system_group }}"
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+
+    - name: "Create Prometheus directories"
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ prometheus_system_user }}"
+        group: "{{ prometheus_system_group }}"
+        mode: "0755"
+      loop:
+        - /etc/prometheus
+        - /var/lib/prometheus
+
+    - name: "Download Prometheus archive"
+      get_url:
+        url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}/prometheus-{{ prometheus_version }}.linux-amd64.tar.gz"
+        dest: /tmp/prometheus-{{ prometheus_version }}.linux-amd64.tar.gz
+        mode: "0644"
+
+    - name: "Extract Prometheus archive"
+      unarchive:
+        src: /tmp/prometheus-{{ prometheus_version }}.linux-amd64.tar.gz
+        dest: /opt/
+        remote_src: yes
+        creates: /opt/prometheus-{{ prometheus_version }}.linux-amd64
+
+    - name: "Symlink Prometheus directory"
+      file:
+        src: /opt/prometheus-{{ prometheus_version }}.linux-amd64
+        dest: /opt/prometheus
+        state: link
+        force: yes
+
+    - name: "Install Prometheus binaries"
+      copy:
+        src: "/opt/prometheus-{{ prometheus_version }}.linux-amd64/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        owner: "{{ prometheus_system_user }}"
+        group: "{{ prometheus_system_group }}"
+        mode: "0755"
+        remote_src: yes
+      loop:
+        - prometheus
+        - promtool
+
+    - name: "Link Prometheus console assets"
+      file:
+        src: "/opt/prometheus-{{ prometheus_version }}.linux-amd64/{{ item }}"
+        dest: "/etc/prometheus/{{ item }}"
+        state: link
+        force: yes
+      loop:
+        - consoles
+        - console_libraries
+
+    - name: "Render Prometheus configuration"
+      template:
+        src: prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        owner: "{{ prometheus_system_user }}"
+        group: "{{ prometheus_system_group }}"
+        mode: "0644"
+      notify: Restart Prometheus service
+
+    - name: "Install Prometheus alert and recording rules"
+      copy:
+        src: "{{ item }}"
+        dest: "/etc/prometheus/{{ item }}"
+        owner: "{{ prometheus_system_user }}"
+        group: "{{ prometheus_system_group }}"
+        mode: "0644"
+      loop:
+        - alerts.yml
+        - recording_rules.yml
+      notify: Restart Prometheus service
+
+    - name: "Install Prometheus systemd unit"
+      template:
+        src: prometheus.service.j2
+        dest: /etc/systemd/system/prometheus.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart Prometheus service
+
+    - name: "Reload systemd daemon"
+      systemd:
+        daemon_reload: yes
+
+    - name: "Ensure Prometheus service is enabled and running"
+      systemd:
+        name: prometheus
+        enabled: yes
+        state: started
+  when:
+    - ansible_system != 'Darwin'
+    - not prometheus_skip_installation | default(false)
+
+- block:
+    - name: "Verify Homebrew is installed (macOS)"
+      command: which brew
+      register: brew_path_check
+      changed_when: false
+      failed_when: brew_path_check.rc != 0
+
+    - name: "Check if Prometheus is installed (macOS)"
+      command: brew list prometheus
+      register: prometheus_brew_check
+      failed_when: false
+      changed_when: false
+
+    - name: "Install Prometheus via Homebrew"
+      command: brew install prometheus
+      when:
+        - prometheus_brew_check.rc != 0
+        - prometheus_install_with_brew | default(true)
+
+    - name: "Determine Homebrew prefix"
+      command: brew --prefix
+      register: homebrew_prefix_result
+      changed_when: false
+
+    - name: "Set Prometheus config directory"
+      set_fact:
+        prometheus_config_dir: "{{ homebrew_prefix_result.stdout | default('/opt/homebrew') }}/etc"
+
+    - name: "Ensure Prometheus config directory exists (macOS)"
+      file:
+        path: "{{ prometheus_config_dir }}"
+        state: directory
+
+    - name: "Render Prometheus configuration (macOS)"
+      template:
+        src: prometheus.yml.j2
+        dest: "{{ prometheus_config_dir }}/prometheus.yml"
+        mode: "0644"
+
+    - name: "Install Prometheus alert and recording rules (macOS)"
+      copy:
+        src: "{{ item }}"
+        dest: "{{ prometheus_config_dir }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - alerts.yml
+        - recording_rules.yml
+
+    - name: "Restart Prometheus service (macOS)"
+      command: brew services restart prometheus
+
+    - name: "Enable Prometheus service on login (macOS)"
+      command: brew services start prometheus
+      register: brew_start
+      changed_when: "'already started' not in brew_start.stdout | default('')"
+  when:
+    - ansible_system == 'Darwin'
+

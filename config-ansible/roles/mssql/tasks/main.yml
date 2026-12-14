@@ -1,0 +1,182 @@
+---
+# Install and configure Microsoft SQL Server on Linux (Ubuntu/Debian/RHEL)
+# Docs: https://learn.microsoft.com/en-us/sql/linux/sql-server-linux-setup
+
+- name: Display MSSQL configuration
+  debug:
+    msg: |
+      SQL Server:
+        Version: {{ mssql_version }}
+        Port: {{ mssql_port }}
+        Data dir: {{ mssql_data_dir }}
+        PID: {{ mssql_pid }}
+
+- name: Require amd64/x86_64 host for SQL Server
+  fail:
+    msg: >-
+      Microsoft SQL Server on Linux supports x86_64/amd64 only.
+      This host is {{ ansible_architecture }}. Use an amd64 VM (not Apple Silicon/ARM multipass).
+  when: ansible_architecture not in ["x86_64", "amd64"]
+
+- name: Require SA password
+  fail:
+    msg: "mssql_sa_password is required (Microsoft SA complexity rules apply)."
+  when: (mssql_sa_password | default('') | length) < 8
+
+- name: Map Ubuntu release to Microsoft package channel
+  set_fact:
+    mssql_ubuntu_codename: >-
+      {{
+        '22.04' if ansible_distribution_major_version | int >= 22
+        else '20.04' if ansible_distribution_major_version | int >= 20
+        else '18.04'
+      }}
+  when: ansible_os_family == "Debian"
+
+- name: Install prerequisites (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: [apt-transport-https, ca-certificates, curl, gnupg, software-properties-common]
+    state: present
+    update_cache: yes
+  when: ansible_os_family == "Debian"
+
+- name: Add Microsoft package signing key (Debian/Ubuntu)
+  become: yes
+  shell: |
+    set -euo pipefail
+    curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+  args:
+    executable: /bin/bash
+    creates: /usr/share/keyrings/microsoft-prod.gpg
+  when: ansible_os_family == "Debian"
+
+- name: Add Microsoft SQL Server repository (Debian/Ubuntu)
+  become: yes
+  copy:
+    dest: /etc/apt/sources.list.d/mssql-server.list
+    mode: "0644"
+    content: |
+      deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/{{ mssql_ubuntu_codename }}/mssql-server-{{ mssql_version }} {{ 'jammy' if mssql_ubuntu_codename == '22.04' else ('focal' if mssql_ubuntu_codename == '20.04' else 'bionic') }} main
+  when: ansible_os_family == "Debian"
+
+- name: Update apt cache for MSSQL (Debian/Ubuntu)
+  become: yes
+  apt:
+    update_cache: yes
+  when: ansible_os_family == "Debian"
+
+- name: Install mssql-server (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: mssql-server
+    state: present
+  when: ansible_os_family == "Debian"
+
+- name: Add Microsoft SQL Server repository (RedHat)
+  become: yes
+  yum_repository:
+    name: mssql-server
+    description: Microsoft SQL Server {{ mssql_version }}
+    baseurl: "https://packages.microsoft.com/rhel/{{ ansible_distribution_major_version }}/mssql-server-{{ mssql_version }}"
+    gpgcheck: yes
+    gpgkey: https://packages.microsoft.com/keys/microsoft.asc
+    enabled: yes
+  when: ansible_os_family == "RedHat"
+
+- name: Install mssql-server (RedHat)
+  become: yes
+  yum:
+    name: mssql-server
+    state: present
+  when: ansible_os_family == "RedHat"
+
+- name: Ensure data directory exists
+  become: yes
+  file:
+    path: "{{ mssql_data_dir }}"
+    state: directory
+    owner: mssql
+    group: mssql
+    mode: "0750"
+  ignore_errors: yes
+
+- name: Check whether SQL Server is already configured
+  become: yes
+  stat:
+    path: /var/opt/mssql/mssql.conf
+  register: mssql_conf_stat
+
+- name: First-time SQL Server setup (EULA + SA + edition)
+  become: yes
+  shell: |
+    set -euo pipefail
+    export ACCEPT_EULA=Y
+    export MSSQL_SA_PASSWORD='{{ mssql_sa_password }}'
+    export MSSQL_PID='{{ mssql_pid }}'
+    /opt/mssql/bin/mssql-conf -n setup accept-eula
+  args:
+    executable: /bin/bash
+  no_log: true
+  when: not mssql_conf_stat.stat.exists
+  notify: restart mssql
+
+- name: Set SQL Server TCP port and listen address
+  become: yes
+  shell: |
+    set -euo pipefail
+    /opt/mssql/bin/mssql-conf set network.tcpport {{ mssql_port | int }}
+    /opt/mssql/bin/mssql-conf set network.ipaddress {{ mssql_listen_address }}
+  args:
+    executable: /bin/bash
+  notify: restart mssql
+
+- name: Ensure mssql-server is enabled and started
+  become: yes
+  systemd:
+    name: mssql-server
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+- name: Wait for SQL Server TCP port
+  wait_for:
+    port: "{{ mssql_port | int }}"
+    host: 127.0.0.1
+    delay: 3
+    timeout: 120
+
+- name: Add Microsoft tools repository (Debian/Ubuntu)
+  become: yes
+  copy:
+    dest: /etc/apt/sources.list.d/msprod.list
+    mode: "0644"
+    content: |
+      deb [arch=amd64,arm64,armhf signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/{{ mssql_ubuntu_codename }}/prod {{ 'jammy' if mssql_ubuntu_codename == '22.04' else ('focal' if mssql_ubuntu_codename == '20.04' else 'bionic') }} main
+  when:
+    - ansible_os_family == "Debian"
+    - mssql_install_tools | bool
+
+- name: Install mssql-tools18 (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: [mssql-tools18, unixodbc-dev]
+    state: present
+    update_cache: yes
+  environment:
+    ACCEPT_EULA: "Y"
+  when:
+    - ansible_os_family == "Debian"
+    - mssql_install_tools | bool
+  ignore_errors: yes
+
+- name: Show installed SQL Server version
+  become: yes
+  shell: |
+    /opt/mssql/bin/sqlservr --version 2>/dev/null | head -3 || true
+  register: mssql_version_out
+  changed_when: false
+
+- name: Display installed version banner
+  debug:
+    var: mssql_version_out.stdout_lines

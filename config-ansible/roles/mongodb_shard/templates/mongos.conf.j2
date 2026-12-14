@@ -1,0 +1,12 @@
+# Managed by dbOne mongodb_shard (mongos router)
+systemLog:
+  destination: file
+  logAppend: true
+  path: {{ mongodb_log_dir }}/mongos.log
+net:
+  port: {{ mongodb_shard_mongos_port }}
+  bindIp: {{ mongodb_bind_ip }}
+processManagement:
+  timeZoneInfo: /usr/share/zoneinfo
+sharding:
+  configDB: {{ mongodb_shard_config_repl_set }}/{{ mongodb_shard_config_members | join(',') }}

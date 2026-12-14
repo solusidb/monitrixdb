@@ -1,0 +1,32 @@
+---
+# MongoDB Replica Set - Defaults
+# Used for mongodb and percona-mongodb replica set provisioning.
+
+mongodb_version: "7.0"
+mongodb_port: 27017
+mongodb_bind_ip: "0.0.0.0"
+mongodb_repl_set_name: "rs0"
+mongodb_data_dir: "/var/lib/mongodb"
+mongodb_log_dir: "/var/log/mongodb"
+mongodb_log_path: "/var/log/mongodb/mongod.log"
+mongodb_conf_path: "/etc/mongod.conf"
+
+# 0 means calculate WiredTiger cacheSizeGB from free RAM on the node.
+# Set any other number (GB) to keep that value.
+mongodb_wiredtiger_cache_size_gb: 0
+
+# Replica set init: set by control-plane when running on primary
+mongodb_replicaset_do_init: false
+mongodb_replicaset_members: []  # list of "host:port" e.g. ["10.0.0.1:27017", "10.0.0.2:27017"]
+
+# Optional auth (keyFile for internal replica set auth)
+mongodb_keyfile_path: ""
+mongodb_enable_auth: false
+
+# MongoDB Exporter (Prometheus)
+mongodb_exporter_install: true
+mongodb_exporter_version: "0.49.0"
+mongodb_exporter_port: 9216
+mongodb_exporter_binary_path: /usr/local/bin/mongodb_exporter
+mongodb_exporter_mongodb_uri: "mongodb://127.0.0.1:27017"
+mongodb_exporter_listen_address: "0.0.0.0"

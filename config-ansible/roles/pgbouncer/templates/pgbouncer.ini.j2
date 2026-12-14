@@ -1,0 +1,88 @@
+;; PgBouncer Configuration
+;; Architecture: HAProxy → PgBouncer → PostgreSQL
+;; 
+;; Connection Flow:
+;;   Application → HAProxy:5432 → PgBouncer:6432 → PostgreSQL:5432
+;;
+
+[databases]
+;; Database routing configuration
+
+{% set all_backends = (primary_nodes | default([])) + (replica_nodes | default([])) %}
+
+{% if use_haproxy is defined and use_haproxy %}
+;; When HAProxy is in front, just connect to the specified backend
+* = host={{ haproxy_backend_host | default(postgresql_host | default('127.0.0.1')) }} port={{ haproxy_backend_port | default(postgresql_port | default(5432)) }}
+
+{% elif primary_nodes is defined and primary_nodes | length > 0 %}
+;; Direct connection: primary node (Patroni) or one of the primaries (PgEdge master-master; both nodes are writable)
+* = host={{ primary_nodes[0] }} port={{ postgresql_port | default(5432) }}
+
+{% elif pg_backends is defined and pg_backends is iterable and pg_backends|length > 0 %}
+;; Connect to first available backend
+{% for backend in pg_backends %}
+{% if loop.first %}
+{% if backend is string and ':' in backend %}
+{% set backend_parts = backend.split(':') %}
+{% set backend_host = backend_parts[0] %}
+{% set backend_port = backend_parts[1] | default(postgresql_port | default(5432)) %}
+* = host={{ backend_host }} port={{ backend_port }}
+{% else %}
+* = host={{ backend }} port={{ postgresql_port | default(5432) }}
+{% endif %}
+{% endif %}
+{% endfor %}
+
+{% else %}
+;; Fallback to localhost
+* = host={{ postgresql_host | default('127.0.0.1') }} port={{ postgresql_port | default(5432) }}
+{% endif %}
+
+[pgbouncer]
+;; Network settings
+listen_addr = {{ pgbouncer_listen_addr | default('0.0.0.0') }}
+listen_port = {{ pgbouncer_listen_port | default(6432) }}
+
+;; Authentication
+auth_type = {{ pgbouncer_auth_type | default('md5') }}
+auth_file = /etc/pgbouncer/userlist.txt
+
+;; Pool Mode
+;; - session: Connection assigned for entire session
+;; - transaction: Connection assigned per transaction (recommended)
+;; - statement: Connection assigned per statement
+pool_mode = {{ pgbouncer_pool_mode | default('transaction') }}
+
+;; Connection Limits
+max_client_conn = {{ pgbouncer_max_client_conn | default(1000) }}
+default_pool_size = {{ pgbouncer_default_pool_size | default(25) }}
+min_pool_size = {{ pgbouncer_min_pool_size | default(5) }}
+reserve_pool_size = {{ pgbouncer_reserve_pool_size | default(5) }}
+reserve_pool_timeout = {{ pgbouncer_reserve_pool_timeout | default(3) }}
+max_db_connections = {{ pgbouncer_max_db_connections | default(100) }}
+max_user_connections = {{ pgbouncer_max_user_connections | default(100) }}
+server_round_robin = {{ pgbouncer_server_round_robin | default(1) }}
+
+;; Query settings
+ignore_startup_parameters = {{ pgbouncer_ignore_startup_parameters | default('extra_float_digits,application_name') }}
+
+;; Admin
+admin_users = {{ pgbouncer_admin_users | default('postgres') }}
+stats_users = {{ pgbouncer_stats_users | default('postgres') }}
+
+;; Logging
+logfile = /var/log/pgbouncer/pgbouncer.log
+pidfile = /var/run/pgbouncer/pgbouncer.pid
+
+;; Unix socket
+unix_socket_dir = /var/run/pgbouncer
+unix_socket_mode = 0777
+unix_socket_group = postgres
+
+;; Timeouts
+server_connect_timeout = {{ pgbouncer_server_connect_timeout | default(15) }}
+server_login_retry = {{ pgbouncer_server_login_retry | default(15) }}
+query_timeout = {{ pgbouncer_query_timeout | default(0) }}
+query_wait_timeout = {{ pgbouncer_query_wait_timeout | default(120) }}
+client_idle_timeout = {{ pgbouncer_client_idle_timeout | default(0) }}
+client_login_timeout = {{ pgbouncer_client_login_timeout | default(60) }}

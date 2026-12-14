@@ -1,0 +1,19 @@
+---
+# SYNC POINT 4: All Nodes Joined
+# Verify all nodes have joined the cluster
+
+- name: "[SYNC POINT 4] Verify cluster status from all nodes"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep_%';" | grep -E 'wsrep_cluster_size|wsrep_local_state_comment'
+  register: final_cluster_status
+  changed_when: false
+  failed_when: false
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[SYNC POINT 4] Display cluster status from this node"
+  debug:
+    msg: "Cluster status from {{ inventory_hostname }}: {{ final_cluster_status.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - final_cluster_status is defined

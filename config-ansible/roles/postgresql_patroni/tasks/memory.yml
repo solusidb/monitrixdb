@@ -1,0 +1,72 @@
+---
+# "calculate" means size shared_buffers from free RAM on this node.
+# Matches Auto Tune / tuning_postgres: about 20% of safe RAM, max 8 GB.
+
+- name: Read node memory for PostgreSQL shared_buffers
+  become: yes
+  shell: |
+    python3 - <<'PY'
+    import pathlib
+    total_kb = avail_kb = 0
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "MemTotal:":
+            total_kb = int(parts[1])
+        elif parts[0] == "MemAvailable:":
+            avail_kb = int(parts[1])
+    if avail_kb < 1024:
+        avail_kb = total_kb // 2
+    total_gb = total_kb / 1024 / 1024
+    avail_gb = avail_kb / 1024 / 1024
+    safe_gb = min(total_gb * 0.75, avail_gb)
+    if avail_gb - 0.5 < safe_gb:
+        safe_gb = max(0.128, avail_gb - 0.5)
+    safe_mb = int(safe_gb * 1024)
+    sb = int(safe_mb * 0.20)
+    floor = max(32, min(128, int(safe_mb * 0.10)))
+    if sb < floor:
+        sb = floor
+    if sb > 8192:
+        sb = 8192
+    if sb > safe_mb:
+        sb = max(32, int(safe_mb * 0.15))
+    ecache_gb = max(0.25, total_gb * 0.50)
+    if ecache_gb < 1:
+        ecache = f"{int(ecache_gb * 1024)}MB"
+    else:
+        ecache = f"{int(ecache_gb)}GB"
+    mwm = max(16, min(2048, int(safe_mb * 0.05)))
+    print(f"{sb}MB")
+    print(ecache)
+    print(f"{mwm}MB")
+    PY
+  args:
+    executable: /bin/bash
+  register: postgresql_memory_calc
+  changed_when: false
+  failed_when: false
+  when: (postgresql_shared_buffers | default('calculate')) == 'calculate'
+
+- name: Apply RAM-based PostgreSQL memory settings
+  ansible.builtin.set_fact:
+    postgresql_shared_buffers: "{{ postgresql_memory_calc.stdout_lines[0] | trim }}"
+    postgresql_effective_cache_size: "{{ postgresql_memory_calc.stdout_lines[1] | trim }}"
+    postgresql_maintenance_work_mem: "{{ postgresql_memory_calc.stdout_lines[2] | trim }}"
+  when:
+    - (postgresql_shared_buffers | default('calculate')) == 'calculate'
+    - postgresql_memory_calc.stdout_lines | default([]) | length >= 3
+
+- name: Keep default effective_cache_size when only shared_buffers was set
+  ansible.builtin.set_fact:
+    postgresql_effective_cache_size: "{{ postgresql_effective_cache_size | default('1GB') }}"
+    postgresql_maintenance_work_mem: "{{ postgresql_maintenance_work_mem | default('64MB') }}"
+
+- name: Show PostgreSQL memory size for this node
+  debug:
+    msg: >-
+      shared_buffers={{ postgresql_shared_buffers }},
+      effective_cache_size={{ postgresql_effective_cache_size }},
+      maintenance_work_mem={{ postgresql_maintenance_work_mem }}
+      (sized from free RAM on this node)

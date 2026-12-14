@@ -1,0 +1,40 @@
+name: {{ hostvars[inventory_hostname].ansible_default_ipv4.address | default(inventory_hostname) }}
+data-dir: /var/lib/etcd
+listen-client-urls: http://0.0.0.0:2379
+advertise-client-urls: http://{{ ansible_default_ipv4.address }}:2379
+listen-peer-urls: http://0.0.0.0:2380
+initial-advertise-peer-urls: http://{{ ansible_default_ipv4.address }}:2380
+initial-cluster-token: dbaas-etcd
+initial-cluster: {% for host in groups['etcd'] %}{{ hostvars[host].ansible_default_ipv4.address | default(host) }}=http://{{ hostvars[host].ansible_default_ipv4.address | default(host) }}:2380{% if not loop.last %},{% endif %}{% endfor %}
+initial-cluster-state: new
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

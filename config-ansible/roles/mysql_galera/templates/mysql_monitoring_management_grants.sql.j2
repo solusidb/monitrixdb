@@ -1,0 +1,39 @@
+# Create monitoring and management users for backend (control-plane)
+# Passwords passed as mysql_native_password hash (no plain text) to avoid special chars (! etc.) breaking the client
+# Phase 1: drop all (avoids ERROR 1396 on CREATE when user exists / Galera replication lag)
+{% set mon_hash = mysql_monitoring_password_hash | default('') %}
+{% set mgmt_hash = mysql_management_password_hash | default('') %}
+{% set backend_ips = mysql_backend_server_ips_list | default([]) %}
+{% for ip in backend_ips %}
+DROP USER IF EXISTS 'monitoring'@'{{ ip }}';
+DROP USER IF EXISTS 'management'@'{{ ip }}';
+{% endfor %}
+DROP USER IF EXISTS 'monitoring'@'%';
+DROP USER IF EXISTS 'management'@'%';
+DROP USER IF EXISTS 'monitoring'@'localhost';
+FLUSH PRIVILEGES;
+# Phase 2: create and grant (monitoring@localhost for mysqld_exporter on same host)
+CREATE USER 'monitoring'@'localhost' IDENTIFIED WITH mysql_native_password AS '{{ mon_hash }}';
+GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'localhost';
+GRANT SELECT ON performance_schema.* TO 'monitoring'@'localhost';
+{% for ip in backend_ips %}
+CREATE USER 'monitoring'@'{{ ip }}' IDENTIFIED WITH mysql_native_password AS '{{ mon_hash }}';
+GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'{{ ip }}';
+GRANT SELECT ON performance_schema.* TO 'monitoring'@'{{ ip }}';
+CREATE USER 'management'@'{{ ip }}' IDENTIFIED WITH mysql_native_password AS '{{ mgmt_hash }}';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, LOCK TABLES, EXECUTE, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON *.* TO 'management'@'{{ ip }}';
+GRANT CREATE USER, RELOAD, PROCESS, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'management'@'{{ ip }}';
+GRANT SELECT ON mysql.* TO 'management'@'{{ ip }}';
+GRANT SELECT, DELETE ON performance_schema.* TO 'management'@'{{ ip }}';
+GRANT RELOAD, LOCK TABLES ON *.* TO 'management'@'{{ ip }}';
+{% endfor %}
+CREATE USER 'monitoring'@'%' IDENTIFIED WITH mysql_native_password AS '{{ mon_hash }}';
+GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'monitoring'@'%';
+GRANT SELECT ON performance_schema.* TO 'monitoring'@'%';
+CREATE USER 'management'@'%' IDENTIFIED WITH mysql_native_password AS '{{ mgmt_hash }}';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, LOCK TABLES, EXECUTE, CREATE ROUTINE, ALTER ROUTINE, EVENT, TRIGGER ON *.* TO 'management'@'%';
+GRANT CREATE USER, RELOAD, PROCESS, REPLICATION CLIENT, REPLICATION SLAVE ON *.* TO 'management'@'%';
+GRANT SELECT ON mysql.* TO 'management'@'%';
+GRANT SELECT, DELETE ON performance_schema.* TO 'management'@'%';
+GRANT RELOAD, LOCK TABLES ON *.* TO 'management'@'%';
+FLUSH PRIVILEGES;

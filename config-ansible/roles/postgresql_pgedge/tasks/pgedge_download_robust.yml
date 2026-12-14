@@ -1,0 +1,40 @@
+---
+# Strategy 1: Robust Fallback
+# Tries sources in order: S3 → alternate URLs → local cache. Stops at first success.
+# Use: pgedge_download_strategy: robust (default)
+# Local cache: put install.py in playbook files/ (no delegate_to to avoid SSH to localhost).
+
+- name: Try each mirror in order until one succeeds
+  include_tasks: pgedge_download_one_url.yml
+  loop: "{{ pgedge_install_urls_robust }}"
+  loop_control:
+    loop_var: pgedge_current_url
+  when: not (pgedge_install_succeeded | default(false))
+
+- name: Copy pgedge installer from local cache (offline fallback)
+  copy:
+    src: "{{ playbook_dir }}/{{ pgedge_install_local_path }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+  become: yes
+  register: pgedge_cache_copy
+  failed_when: false
+  when: not (pgedge_install_succeeded | default(false))
+
+- name: Mark succeeded when copied from local cache
+  set_fact:
+    pgedge_install_succeeded: true
+  when: pgedge_cache_copy is succeeded
+
+- name: Ensure pgedge installer is present (robust strategy)
+  stat:
+    path: /tmp/pgedge_install.py
+  register: pgedge_install_present
+
+- name: Fail if no pgedge installer could be obtained (robust)
+  fail:
+    msg: >-
+      pgedge installer download failed from all {{ pgedge_install_urls_robust | length }} mirror(s).
+      Put install.py in playbook files/ ({{ pgedge_install_local_path }}) for offline fallback.
+      Prepare: curl -o {{ pgedge_install_local_path }} {{ pgedge_install_urls_robust[0] }}
+  when: not pgedge_install_present.stat.exists

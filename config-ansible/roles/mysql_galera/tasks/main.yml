@@ -1,0 +1,187 @@
+---
+                                                                  # MySQL Galera Role - New Structured Flow
+# This role installs MySQL/MariaDB/Percona and configures Galera cluster
+# Following the structured flow with clear phases and sync points
+
+# ============================================
+# PREPARATION: Determine cluster configuration
+# ============================================
+- name: Set mysql_service_name and client/process names based on vendor
+  set_fact:
+    mysql_service_name: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+    mysql_client_cmd: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+    mysql_server_process: "{{ 'mariadbd' if mysql_vendor == 'mariadb' else 'mysqld' }}"
+    mysql_client_no_defaults: "{{ '--no-defaults' if mysql_vendor == 'mariadb' else '' }}"
+    galera_client_cnf_path: "{{ '/etc/mysql/galera_client.cnf' if ansible_facts.get('os_family') == 'Debian' else '/etc/my.cnf.d/galera_client.cnf' }}"
+    galera_config_file: "{{ '/etc/mysql/conf.d/galera.cnf' if ansible_facts.get('os_family') == 'Debian' else '/etc/my.cnf.d/galera.cnf' }}"
+
+- name: Set mysql_client_defaults_file (uses galera_client_cnf_path from previous task)
+  set_fact:
+    mysql_client_defaults_file: "{{ '' if mysql_vendor == 'mariadb' else '--defaults-file=' + galera_client_cnf_path }}"
+
+- name: Determine if this is the first node in Galera cluster (for bootstrap)
+  set_fact:
+    is_galera_bootstrap_node: "{{ (mysql_galera_cluster | default(false) | bool) and (mysql_galera_nodes | default([]) | length > 0) and (inventory_hostname == (mysql_galera_nodes | default([]))[0]) }}"
+  when: 
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_galera_nodes is defined
+    - mysql_galera_nodes | default([]) | length > 0
+
+- name: Set default for is_galera_bootstrap_node if not Galera cluster
+  set_fact:
+    is_galera_bootstrap_node: false
+  when: not (mysql_galera_cluster | default(false) | bool)
+
+- name: Display cluster configuration
+  debug:
+    msg: |
+      Galera Cluster Configuration:
+      - Cluster enabled: {{ mysql_galera_cluster | default(false) }}
+      - Is bootstrap node: {{ is_galera_bootstrap_node | default(false) }}
+      - Cluster nodes: {{ mysql_galera_nodes | default([]) }}
+      - Current hostname: {{ inventory_hostname }}
+      - Config file: {{ galera_config_file }}
+  when: mysql_galera_cluster | default(false) | bool
+
+# Galera requires MySQL to listen on 0.0.0.0 so join nodes and monitoring can connect; force it here so next provisioning always gets it right
+- name: Force bind-address 0.0.0.0 for Galera (join nodes + Health Score)
+  set_fact:
+    mysql_bind_address: "0.0.0.0"
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# FASE 1: INSTALLATION (Parallel - All Nodes)
+# ============================================
+- name: "[FASE 1] Run installation phase (Parallel - All Nodes)"
+  include_tasks: phase1_installation.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# SYNC POINT 1: Verify Installation
+# ============================================
+- name: "[SYNC POINT 1] Verify installation on all nodes"
+  include_tasks: sync_point1_verify_install.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# FASE 2: CONFIGURATION (Parallel - All Nodes)
+# ============================================
+- name: "[FASE 2] Run configuration phase (Parallel - All Nodes)"
+  include_tasks: phase2_configuration.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# SYNC POINT 2: Verify Configuration
+# ============================================
+- name: "[SYNC POINT 2] Verify configuration on all nodes"
+  include_tasks: sync_point2_verify_config.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# FASE 3: BOOTSTRAP (Sequential - Node 1 Only)
+# ============================================
+- name: "[FASE 3] Run bootstrap phase (Sequential - Node 1 Only)"
+  include_tasks: phase3_bootstrap.yml
+  when: 
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+# ============================================
+# SYNC POINT 3: Bootstrap Verification
+# ============================================
+- name: "[SYNC POINT 3] Verify bootstrap node is operational"
+  include_tasks: sync_point3_verify_bootstrap.yml
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+# ============================================
+# FASE 4: JOIN OTHER NODES (Parallel - Node 2 & 3)
+# ============================================
+- name: "[FASE 4] Run join nodes phase (Parallel - Node 2 & 3)"
+  include_tasks: phase4_join_nodes.yml
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+# ============================================
+# SYNC POINT 4: All Nodes Joined
+# ============================================
+- name: "[SYNC POINT 4] Verify all nodes have joined"
+  include_tasks: sync_point4_all_joined.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# FASE 5: VERIFICATION (Parallel - All Nodes)
+# ============================================
+- name: "[FASE 5] Run verification phase (Parallel - All Nodes)"
+  include_tasks: phase5_verification.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# MONITORING & MANAGEMENT USERS (create first; passwords from provision, stored in Vault + labels)
+# ============================================
+# User monitoring@localhost must exist before .my.cnf and mysqld_exporter are deployed.
+- name: "[MONITORING] Create monitoring and management users for backend"
+  include_tasks: phase_monitoring_management.yml
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# EXPORTERS: node_exporter + mysqld_exporter (for Health Score & Anomaly Detection)
+# ============================================
+# Tag "exporters" allows: ansible-playbook ... --tags exporters (after provision, to install only exporters)
+- name: "[EXPORTERS] Install node_exporter and mysqld_exporter"
+  include_tasks: phase_exporters.yml
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+# Restart mysqld_exporter so it can connect with monitoring@localhost (already created above)
+- name: "[EXPORTERS] Restart mysqld_exporter after monitoring user is available"
+  become: yes
+  systemd:
+    name: mysqld_exporter
+    state: restarted
+  register: mysqld_exporter_restart
+  ignore_errors: true
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Wait for mysqld_exporter to be listening (so control-plane Prometheus sync can probe)"
+  wait_for:
+    port: "{{ mysql_exporter_port_effective | default(9104) }}"
+    host: "127.0.0.1"
+    delay: 2
+    timeout: 15
+  register: mysqld_exporter_wait
+  ignore_errors: true
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Warn if mysqld_exporter is not listening (e.g. join node MySQL not up)"
+  debug:
+    msg: "WARNING [{{ inventory_hostname }}]: mysqld_exporter not listening on port {{ mysql_exporter_port_effective | default(9104) }}. Ensure MySQL is up then: systemctl start mysqld_exporter"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysqld_exporter_wait is defined
+    - mysqld_exporter_wait.failed | default(false)
+  tags: [exporters]
+
+# ============================================
+# FASE 6: POST-CONFIGURATION (Optional - Parallel - All Nodes)
+# ============================================
+- name: "[FASE 6] Run post-configuration phase (Optional - Parallel - All Nodes)"
+  include_tasks: phase6_post_config.yml
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - false  # Disabled by default, enable if needed
+
+# ============================================
+# FINAL SUMMARY
+# ============================================
+- name: Display final cluster status
+  debug:
+    msg: |
+      ✅ Galera Cluster Provisioning Complete!
+      - All phases completed successfully
+      - Cluster is ready for use
+  when: mysql_galera_cluster | default(false) | bool

@@ -1,0 +1,124 @@
+---
+- name: Ensure prerequisite packages are installed (Debian)
+  apt:
+    name:
+      - curl
+      - unzip
+      - jq
+    state: present
+    update_cache: yes
+  when: 
+    - ansible_os_family | lower == 'debian'
+    - not vault_skip_installation | default(false)
+
+- name: Ensure prerequisite packages are installed (RedHat)
+  yum:
+    name:
+      - curl
+      - unzip
+      - jq
+    state: present
+  when:
+    - ansible_os_family | lower == 'redhat'
+    - not vault_skip_installation | default(false)
+
+- name: Create Vault system group
+  group:
+    name: "{{ vault_system_group }}"
+    system: yes
+
+- name: Create Vault system user
+  user:
+    name: "{{ vault_system_user }}"
+    group: "{{ vault_system_group }}"
+    system: yes
+    shell: /usr/sbin/nologin
+    create_home: no
+
+- name: Create Vault directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ vault_system_user }}"
+    group: "{{ vault_system_group }}"
+    mode: "0755"
+  loop:
+    - "{{ vault_data_directory }}"
+    - "{{ vault_config_directory }}"
+    - "{{ vault_log_directory }}"
+
+- name: Download Vault archive
+  get_url:
+    url: "https://releases.hashicorp.com/vault/{{ vault_version }}/vault_{{ vault_version }}_linux_amd64.zip"
+    dest: /tmp/vault_{{ vault_version }}_linux_amd64.zip
+    mode: "0644"
+  when: not vault_skip_installation | default(false)
+
+- name: Extract Vault binary
+  unarchive:
+    src: /tmp/vault_{{ vault_version }}_linux_amd64.zip
+    dest: /tmp/
+    remote_src: yes
+    creates: /tmp/vault
+
+- name: Install Vault binary
+  copy:
+    src: /tmp/vault
+    dest: /usr/local/bin/vault
+    owner: root
+    group: root
+    mode: "0755"
+    remote_src: yes
+
+- name: Create Vault configuration file
+  template:
+    src: vault.hcl.j2
+    dest: "{{ vault_config_directory }}/vault.hcl"
+    owner: "{{ vault_system_user }}"
+    group: "{{ vault_system_group }}"
+    mode: "0644"
+  notify: Restart Vault service
+
+- name: Install Vault systemd unit
+  template:
+    src: vault.service.j2
+    dest: /etc/systemd/system/vault.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Vault service
+
+- name: Reload systemd daemon
+  systemd:
+    daemon_reload: yes
+
+- name: Ensure Vault service is enabled
+  systemd:
+    name: vault
+    enabled: yes
+    state: started
+  when: not vault_skip_installation | default(false)
+
+- name: Wait for Vault to be ready
+  uri:
+    url: "http://{{ vault_listen_address }}:{{ vault_port }}/v1/sys/health"
+    method: GET
+    status_code: [200, 429, 472, 473]
+    timeout: 10
+  register: vault_health_check
+  until: vault_health_check.status in [200, 429, 472, 473]
+  retries: 30
+  delay: 2
+  ignore_errors: yes
+  when: not vault_skip_installation | default(false)
+
+- name: Display Vault status
+  debug:
+    msg: |
+      Vault server installation completed!
+      Vault API address: {{ vault_api_addr }}
+      Vault UI: http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:{{ vault_port }}/ui
+      Status code: {{ vault_health_check.status | default('unknown') }}
+  when: 
+    - not vault_skip_installation | default(false)
+    - vault_health_check is defined

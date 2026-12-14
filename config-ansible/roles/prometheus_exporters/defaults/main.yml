@@ -1,0 +1,94 @@
+---
+# Listen on all interfaces (0.0.0.0) so Prometheus can scrape via IPv4; :port alone may bind IPv6-only (:::)
+node_exporter_listen_address: "0.0.0.0"
+node_exporter_version: "1.8.2"
+node_exporter_port: 9100
+node_exporter_binary_path: /usr/local/bin/node_exporter
+node_exporter_package_binary_path: /usr/bin/prometheus-node-exporter
+node_exporter_enable_systemd_collector: true
+node_exporter_systemd_unit_include: "^(haproxy|node_exporter|prometheus-node-exporter|postgres_exporter|prometheus-postgres-exporter)\\.service$"
+node_exporter_additional_flags: []
+node_exporter_service_user: "{{ 'root' if node_exporter_enable_systemd_collector else 'prometheus' }}"
+node_exporter_service_group: "{{ 'root' if node_exporter_enable_systemd_collector else 'prometheus' }}"
+
+prometheus_exporter_install_method: auto  # auto | package | tar
+node_exporter_package_names:
+  debian: prometheus-node-exporter
+  redhat: prometheus-node-exporter
+  default: prometheus-node-exporter
+node_exporter_service_names:
+  debian: prometheus-node-exporter
+  redhat: prometheus-node-exporter
+  default: prometheus-node-exporter
+
+postgres_exporter_version: "0.15.0"
+postgres_exporter_download_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+postgres_exporter_download_url: "https://github.com/prometheus-community/postgres_exporter/releases/download/v{{ postgres_exporter_version }}/postgres_exporter-{{ postgres_exporter_version }}.linux-{{ postgres_exporter_download_arch }}.tar.gz"
+postgres_exporter_archive_path: "/tmp/postgres_exporter-{{ postgres_exporter_version }}.linux-{{ postgres_exporter_download_arch }}.tar.gz"
+postgres_exporter_extract_path: "/tmp/postgres_exporter-{{ postgres_exporter_version }}"
+postgres_exporter_package_names:
+  debian: prometheus-postgres-exporter
+  redhat: prometheus-postgres-exporter
+  default: postgres_exporter
+postgres_exporter_service_names:
+  debian: prometheus-postgres-exporter
+  redhat: prometheus-postgres-exporter
+  default: postgres_exporter
+postgres_exporter_listen_address: "0.0.0.0"
+postgres_exporter_port: 9187
+postgres_exporter_binary_path: /usr/local/bin/postgres_exporter
+postgres_exporter_package_binary_path: /usr/bin/prometheus-postgres-exporter
+postgres_exporter_data_source: "postgresql://postgres:changeme@localhost:5432/postgres?sslmode=disable"
+postgres_exporter_custom_query_path: /etc/postgres_exporter/custom-queries.yml
+postgres_exporter_custom_queries: true
+postgres_exporter_database_size_enabled: true
+postgres_exporter_database_size_sample_interval: "5m"
+postgres_exporter_database_include_regex: ".*"
+# Cap cardinality for pg_stat_statements custom query (PMM-style top-N digests)
+postgres_exporter_pg_stat_statements_limit: 50
+postgres_exporter_env_file_map:
+  debian: /etc/default/prometheus-postgres-exporter
+  redhat: /etc/sysconfig/prometheus-postgres-exporter
+  default: /etc/default/prometheus-postgres-exporter
+postgres_exporter_env_file: "{{ postgres_exporter_env_file_map[ansible_os_family | lower] | default(postgres_exporter_env_file_map['default']) }}"
+
+# HAProxy Exporter configuration
+haproxy_exporter_version: "0.15.0"
+haproxy_exporter_port: 9101
+haproxy_exporter_binary_path: /usr/local/bin/haproxy_exporter
+haproxy_exporter_scrape_uri: "http://localhost:8404/stats;csv"
+haproxy_exporter_package_names:
+  debian: prometheus-haproxy-exporter
+  redhat: prometheus-haproxy-exporter
+  default: prometheus-haproxy-exporter
+haproxy_exporter_service_names:
+  debian: prometheus-haproxy-exporter
+  redhat: prometheus-haproxy-exporter
+  default: haproxy_exporter
+
+# PgBouncer Exporter configuration
+pgbouncer_exporter_version: "0.7.0"
+pgbouncer_exporter_port: 9127
+pgbouncer_exporter_binary_path: /usr/local/bin/pgbouncer_exporter
+pgbouncer_exporter_connection_string: "postgres://postgres:changeme@localhost:6432/pgbouncer?sslmode=disable"
+pgbouncer_exporter_package_names:
+  debian: prometheus-pgbouncer-exporter
+  redhat: prometheus-pgbouncer-exporter
+  default: pgbouncer_exporter
+pgbouncer_exporter_service_names:
+  debian: prometheus-pgbouncer-exporter
+  redhat: prometheus-pgbouncer-exporter
+  default: pgbouncer_exporter
+
+# ClickHouse Exporter (when engine is clickhouse)
+prometheus_exporter_install_clickhouse: false
+clickhouse_exporter_version: "1.0.0"
+clickhouse_exporter_port: 9363
+clickhouse_exporter_binary_path: /usr/local/bin/clickhouse_exporter
+clickhouse_exporter_scrape_uri: "http://127.0.0.1:8123"
+clickhouse_exporter_listen_address: "0.0.0.0"
+# Pre-built binary (override if you have a mirror). Empty = build from source.
+clickhouse_exporter_download_url: ""
+
+# Additional labels to attach to exporters (optional)
+exporter_extra_env: {}

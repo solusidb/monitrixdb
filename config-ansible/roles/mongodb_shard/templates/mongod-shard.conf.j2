@@ -1,0 +1,16 @@
+# Managed by dbOne mongodb_shard (shard member)
+storage:
+  dbPath: {{ mongodb_data_root }}/shard0
+systemLog:
+  destination: file
+  logAppend: true
+  path: {{ mongodb_log_dir }}/mongod-shard.log
+net:
+  port: {{ mongodb_shard_shard_port }}
+  bindIp: {{ mongodb_bind_ip }}
+processManagement:
+  timeZoneInfo: /usr/share/zoneinfo
+replication:
+  replSetName: {{ mongodb_shard_shard_repl_set }}
+sharding:
+  clusterRole: shardsvr

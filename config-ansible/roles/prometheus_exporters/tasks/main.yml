@@ -1,0 +1,1004 @@
+---
+
+- name: Ensure /opt/tmp exists and is writable
+  become: yes
+  file:
+    path: /opt/tmp
+    state: directory
+    mode: '1777'
+    owner: root
+    group: root
+  failed_when: false
+
+- name: Record host OS for exporter install
+  debug:
+    msg: >-
+      Installing exporters on {{ inventory_hostname }}
+      os_family={{ ansible_os_family | default('unknown') }}
+      distribution={{ ansible_distribution | default('unknown') }}
+      service_mgr={{ ansible_service_mgr | default('unknown') }}
+      arch={{ ansible_architecture | default('unknown') }}
+
+- name: Prepare exporter prerequisites
+  become: yes
+  block:
+    - name: Install required packages (Debian)
+      apt:
+        name:
+          - curl
+          - tar
+        state: present
+        update_cache: yes
+      when:
+        - ansible_os_family | lower == 'debian'
+        - prometheus_exporter_install_method != 'package'
+
+    - name: Install required packages (RedHat)
+      yum:
+        name:
+          - curl
+          - tar
+        state: present
+      when:
+        - ansible_os_family | lower == 'redhat'
+        - prometheus_exporter_install_method != 'package'
+
+    - name: Install required packages (other Linux families)
+      package:
+        name:
+          - curl
+          - tar
+        state: present
+      when:
+        - ansible_os_family | lower not in ['debian', 'redhat']
+        - ansible_system | lower == 'linux'
+        - prometheus_exporter_install_method != 'package'
+
+    - name: Create system user for exporters
+      user:
+        name: prometheus
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+
+    - name: Determine exporter architecture
+      set_fact:
+        exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+
+    - name: Define archive paths for tarball installations
+      set_fact:
+        node_exporter_archive_path: "/tmp/node_exporter-{{ node_exporter_version }}.linux-{{ exporter_arch }}.tar.gz"
+        node_exporter_extract_path: "/tmp/node_exporter-{{ node_exporter_version }}"
+
+    - name: Build node exporter start flags
+      set_fact:
+        node_exporter_flags: "{{ (['--web.listen-address=' ~ (node_exporter_listen_address | default('0.0.0.0')) ~ ':' ~ node_exporter_port] + (['--collector.systemd', \"--collector.systemd.unit-include='\" ~ node_exporter_systemd_unit_include ~ \"'\"] if node_exporter_enable_systemd_collector else []) + (node_exporter_additional_flags | default([]))) | join(' ') }}"
+
+    - name: Resolve exporter package and service names
+      set_fact:
+        node_exporter_package_name: "{{ node_exporter_package_names[ansible_os_family | lower] | default(node_exporter_package_names['default']) }}"
+        node_exporter_service_name_pkg: "{{ node_exporter_service_names[ansible_os_family | lower] | default(node_exporter_service_names['default']) }}"
+        postgres_exporter_package_name: "{{ postgres_exporter_package_names[ansible_os_family | lower] | default(postgres_exporter_package_names['default']) }}"
+        postgres_exporter_service_name_pkg: "{{ postgres_exporter_service_names[ansible_os_family | lower] | default(postgres_exporter_service_names['default']) }}"
+
+    - name: Initialise exporter installation flags
+      set_fact:
+        node_exporter_package_installed: false
+        postgres_exporter_package_installed: false
+        node_exporter_tar_installed: false
+        postgres_exporter_tar_installed: false
+
+    - name: Attempt to install node exporter via package manager
+      package:
+        name: "{{ node_exporter_package_name }}"
+        state: present
+      register: node_exporter_package_result
+      ignore_errors: true
+      when:
+        - prometheus_exporter_install_node | default(true)
+        - prometheus_exporter_install_method in ['auto', 'package']
+
+    - name: Record node exporter package installation result
+      set_fact:
+        node_exporter_package_installed: "{{ node_exporter_package_result is defined and (node_exporter_package_result.failed is not defined or not node_exporter_package_result.failed) }}"
+      when:
+        - prometheus_exporter_install_node | default(true)
+        - prometheus_exporter_install_method in ['auto', 'package']
+
+    - name: Fail when node exporter package installation is required
+      fail:
+        msg: "Package installation requested for node_exporter, but package '{{ node_exporter_package_name }}' is unavailable."
+      when:
+        - prometheus_exporter_install_node | default(true)
+        - prometheus_exporter_install_method == 'package'
+        - not node_exporter_package_installed
+
+    - name: Install node exporter from tarball
+      when:
+        - prometheus_exporter_install_node | default(true)
+        - prometheus_exporter_install_method == 'tar' or (prometheus_exporter_install_method == 'auto' and not node_exporter_package_installed)
+      block:
+        - name: Download node_exporter archive
+          get_url:
+            url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-{{ exporter_arch }}.tar.gz"
+            dest: "{{ node_exporter_archive_path }}"
+            mode: "0644"
+            timeout: 90
+
+        - name: Ensure node exporter temp directory exists
+          file:
+            path: "{{ node_exporter_extract_path }}"
+            state: directory
+
+        - name: Extract node_exporter binary
+          unarchive:
+            src: "{{ node_exporter_archive_path }}"
+            dest: "{{ node_exporter_extract_path }}"
+            remote_src: yes
+            creates: "{{ node_exporter_extract_path }}/node_exporter-{{ node_exporter_version }}.linux-{{ exporter_arch }}/node_exporter"
+
+        - name: Install node_exporter binary
+          copy:
+            src: "{{ node_exporter_extract_path }}/node_exporter-{{ node_exporter_version }}.linux-{{ exporter_arch }}/node_exporter"
+            dest: "{{ node_exporter_binary_path }}"
+            owner: prometheus
+            group: prometheus
+            mode: "0755"
+            remote_src: yes
+
+        - name: Create node_exporter systemd unit
+          when: ansible_service_mgr | default('systemd') == 'systemd'
+          copy:
+            dest: /etc/systemd/system/node_exporter.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Prometheus Node Exporter
+              Wants=network-online.target
+              After=network-online.target
+
+              [Service]
+              User={{ node_exporter_service_user }}
+              Group={{ node_exporter_service_group }}
+              Type=simple
+              ExecStart={{ node_exporter_binary_path }} {{ node_exporter_flags }}
+              Restart=on-failure
+
+              [Install]
+              WantedBy=multi-user.target
+          notify: Restart node exporter
+
+        - name: Register node_exporter with OpenRC
+          when: ansible_service_mgr | default('') == 'openrc'
+          copy:
+            dest: /etc/init.d/node_exporter
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/sbin/openrc-run
+              name="node_exporter"
+              command="{{ node_exporter_binary_path }}"
+              command_args="{{ node_exporter_flags }}"
+              command_user="{{ node_exporter_service_user }}"
+              command_background=true
+              pidfile="/run/node_exporter.pid"
+              depend() { need net; }
+          notify: Restart node exporter openrc
+
+        - name: Mark node exporter tarball installation
+          set_fact:
+            node_exporter_tar_installed: true
+      rescue:
+        - name: Warn node_exporter tarball install failed
+          debug:
+            msg: "WARNING [{{ inventory_hostname }}]: node_exporter tarball install failed (e.g. download/timeout). Install manually or re-run playbook."
+      ignore_errors: true
+
+    - name: Attempt to install postgres exporter via package manager
+      package:
+        name: "{{ postgres_exporter_package_name }}"
+        state: present
+      register: postgres_exporter_package_result
+      ignore_errors: true
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_enabled | default(true)
+        - prometheus_exporter_install_method in ['auto', 'package']
+
+    - name: Record postgres exporter package installation result
+      set_fact:
+        postgres_exporter_package_installed: "{{ postgres_exporter_package_result is defined and (postgres_exporter_package_result.failed is not defined or not postgres_exporter_package_result.failed) }}"
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_enabled | default(true)
+        - prometheus_exporter_install_method in ['auto', 'package']
+
+    - name: Fail when postgres exporter package installation is required
+      fail:
+        msg: "Package installation requested for postgres exporter, but package '{{ postgres_exporter_package_name }}' is unavailable."
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_enabled | default(true)
+        - prometheus_exporter_install_method == 'package'
+        - not postgres_exporter_package_installed
+
+    - name: Install postgres exporter from tarball
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_enabled | default(true)
+        - prometheus_exporter_install_method == 'tar' or (prometheus_exporter_install_method == 'auto' and not postgres_exporter_package_installed)
+      block:
+        - name: Download postgres_exporter archive
+          get_url:
+            url: "{{ postgres_exporter_download_url }}"
+            dest: "{{ postgres_exporter_archive_path }}"
+            mode: "0644"
+
+        - name: Ensure postgres exporter temp directory exists
+          file:
+            path: "{{ postgres_exporter_extract_path }}"
+            state: directory
+
+        - name: Extract postgres_exporter binary
+          unarchive:
+            src: "{{ postgres_exporter_archive_path }}"
+            dest: "{{ postgres_exporter_extract_path }}"
+            remote_src: yes
+            creates: "{{ postgres_exporter_extract_path }}/postgres_exporter-{{ postgres_exporter_version }}.linux-{{ postgres_exporter_download_arch }}/postgres_exporter"
+
+        - name: Install postgres_exporter binary
+          copy:
+            src: "{{ postgres_exporter_extract_path }}/postgres_exporter-{{ postgres_exporter_version }}.linux-{{ postgres_exporter_download_arch }}/postgres_exporter"
+            dest: "{{ postgres_exporter_binary_path }}"
+            owner: prometheus
+            group: prometheus
+            mode: "0755"
+            remote_src: yes
+
+        - name: Create postgres_exporter systemd unit
+          when: ansible_service_mgr | default('systemd') == 'systemd'
+          copy:
+            dest: /etc/systemd/system/postgres_exporter.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Prometheus PostgreSQL Exporter
+              Wants=network-online.target
+              After=network-online.target
+
+              [Service]
+              User=prometheus
+              Group=prometheus
+              Type=simple
+              Environment="DATA_SOURCE_NAME={{ postgres_exporter_data_source }}"
+              {% if postgres_exporter_custom_queries %}
+              Environment="PG_EXPORTER_EXTEND_QUERY_PATH={{ postgres_exporter_custom_query_path }}"
+              {% endif %}
+              ExecStart={{ postgres_exporter_binary_path }} --web.listen-address={{ postgres_exporter_listen_address | default('0.0.0.0') }}:{{ postgres_exporter_port }}
+              Restart=on-failure
+
+              [Install]
+              WantedBy=multi-user.target
+          notify: Restart postgres exporter
+
+        - name: Register postgres_exporter with OpenRC
+          when: ansible_service_mgr | default('') == 'openrc'
+          copy:
+            dest: /etc/init.d/postgres_exporter
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/sbin/openrc-run
+              name="postgres_exporter"
+              command="{{ postgres_exporter_binary_path }}"
+              command_args="--web.listen-address={{ postgres_exporter_listen_address | default('0.0.0.0') }}:{{ postgres_exporter_port }}"
+              command_user="prometheus"
+              command_background=true
+              pidfile="/run/postgres_exporter.pid"
+              export DATA_SOURCE_NAME="{{ postgres_exporter_data_source }}"
+              depend() { need net; }
+          notify: Restart postgres exporter openrc
+
+        - name: Mark postgres exporter tarball installation
+          set_fact:
+            postgres_exporter_tar_installed: true
+
+    - name: Reload systemd daemon when custom units were added
+      systemd:
+        daemon_reload: yes
+      when:
+        - node_exporter_tar_installed
+          or postgres_exporter_tar_installed
+          or (postgres_exporter_package_installed and postgres_exporter_custom_queries)
+
+    - name: Check node exporter tarball service status
+      systemd:
+        name: node_exporter
+      register: node_exporter_tar_service_status
+      failed_when: false
+      changed_when: false
+      when: 
+        - prometheus_exporter_install_node | default(true)
+        - node_exporter_tar_installed
+
+    - name: Ensure node exporter service (tarball install) is enabled and started
+      systemd:
+        name: node_exporter
+        enabled: yes
+        state: started
+      register: node_exporter_tar_start_result
+      ignore_errors: true
+      when: 
+        - prometheus_exporter_install_node | default(true)
+        - node_exporter_tar_installed
+        - node_exporter_tar_service_status.status.ActiveState | default('inactive') != 'active'
+
+    - name: Handle node exporter tarball service start failure
+      block:
+        - name: Get service status for debugging
+          command: systemctl status node_exporter || true
+          register: node_exporter_tar_status_output
+          changed_when: false
+          failed_when: false
+
+        - name: Get detailed error information from journal
+          command: journalctl -u node_exporter -n 50 --no-pager || true
+          register: node_exporter_tar_journal_logs
+          failed_when: false
+          changed_when: false
+
+        - name: Check if port 9100 is in use
+          command: ss -tlnp | grep :9100 || true
+          register: port_9100_check_tar
+          failed_when: false
+          changed_when: false
+
+        - name: Check if node_exporter binary exists
+          stat:
+            path: "{{ node_exporter_binary_path }}"
+          register: node_exporter_tar_binary_check
+          failed_when: false
+
+        - name: Warn when node exporter (tarball) failed to start (play continues)
+          debug:
+            msg: |
+              WARNING: Node exporter service (tarball install) failed to start on {{ inventory_hostname }}. Play continues; fix manually if needed.
+              Service: {{ node_exporter_tar_service_status.status.ActiveState | default('unknown') }} / {{ node_exporter_tar_service_status.status.SubState | default('unknown') }}
+              Journal (last 10): {{ (node_exporter_tar_journal_logs.stdout_lines | default([]))[-10:] | join('\n') }}
+              Port 9100: {{ port_9100_check_tar.stdout | default('not in use') }}
+          when:
+            - prometheus_exporter_install_node | default(true)
+            - node_exporter_tar_installed
+            - node_exporter_tar_start_result is defined
+            - node_exporter_tar_start_result.failed | default(false)
+            - node_exporter_tar_service_status.status.ActiveState | default('inactive') != 'active'
+
+        - name: Fail with detailed error message for node exporter (tarball)
+          fail:
+            msg: |
+              Node exporter service (tarball install) failed to start.
+              
+              Service Status:
+              {{ node_exporter_tar_status_output.stdout | default('N/A') | indent(2) }}
+              
+              Service State:
+              - Active: {{ node_exporter_tar_service_status.status.ActiveState | default('unknown') }}
+              - SubState: {{ node_exporter_tar_service_status.status.SubState | default('unknown') }}
+              
+              Journal Logs (last 50 lines):
+              {{ node_exporter_tar_journal_logs.stdout | default('N/A') | indent(2) }}
+              
+              Port Check:
+              - Port 9100: {{ port_9100_check_tar.stdout | default('Not in use') }}
+              
+              Binary Check:
+              - Binary path: {{ node_exporter_binary_path }}
+              - Binary exists: {{ node_exporter_tar_binary_check.stat.exists | default(false) }}
+              
+              Troubleshooting Steps:
+              1. Check service status: systemctl status node_exporter
+              2. Check logs: journalctl -u node_exporter -n 50
+              3. Check if port 9100 is in use: ss -tlnp | grep :9100
+              4. Check if binary exists: ls -la {{ node_exporter_binary_path }}
+              5. Try manual start: systemctl start node_exporter
+              6. If port conflict, stop conflicting service or change node_exporter_port
+          ignore_errors: true
+      when:
+        - prometheus_exporter_install_node | default(true)
+        - node_exporter_tar_installed
+        - node_exporter_tar_start_result is defined
+        - node_exporter_tar_start_result.failed | default(false)
+        - node_exporter_tar_service_status.status.ActiveState | default('inactive') != 'active'
+
+    - name: Check node exporter package service status
+      systemd:
+        name: "{{ node_exporter_service_name_pkg }}"
+      register: node_exporter_pkg_service_status
+      failed_when: false
+      changed_when: false
+      when: 
+        - prometheus_exporter_install_node | default(true)
+        - node_exporter_package_installed
+
+    - name: Ensure node exporter package service is enabled and started
+      systemd:
+        name: "{{ node_exporter_service_name_pkg }}"
+        enabled: yes
+        state: started
+      register: node_exporter_pkg_start_result
+      ignore_errors: true
+      when: 
+        - prometheus_exporter_install_node | default(true)
+        - node_exporter_package_installed
+        - node_exporter_pkg_service_status.status.ActiveState | default('inactive') != 'active'
+
+    - name: Handle node exporter package service start failure
+      block:
+        - name: Get service status for debugging
+          command: systemctl status "{{ node_exporter_service_name_pkg }}" || true
+          register: node_exporter_pkg_status_output
+          changed_when: false
+          failed_when: false
+
+        - name: Get detailed error information from journal
+          command: journalctl -u "{{ node_exporter_service_name_pkg }}" -n 50 --no-pager || true
+          register: node_exporter_journal_logs
+          failed_when: false
+          changed_when: false
+
+        - name: Check if port 9100 is in use
+          command: ss -tlnp | grep :9100 || true
+          register: port_9100_check
+          failed_when: false
+          changed_when: false
+
+        - name: Check if node_exporter binary exists
+          stat:
+            path: "{{ node_exporter_package_binary_path }}"
+          register: node_exporter_binary_check
+          failed_when: false
+
+        - name: Check if another node_exporter service is running
+          command: systemctl list-units --type=service --state=running | grep -i node_exporter || true
+          register: other_node_exporter_services
+          changed_when: false
+          failed_when: false
+
+        - name: Try to stop and restart service if it exists but failed
+          block:
+            - name: Stop service before restart
+              systemd:
+                name: "{{ node_exporter_service_name_pkg }}"
+                state: stopped
+              ignore_errors: true
+
+            - name: Reload systemd daemon
+              systemd:
+                daemon_reload: yes
+
+            - name: Try to start service again
+              systemd:
+                name: "{{ node_exporter_service_name_pkg }}"
+                state: started
+              register: node_exporter_retry_start
+              ignore_errors: true
+
+        - name: Fail with detailed error message for node exporter (package)
+          fail:
+            msg: |
+              Node exporter service ({{ node_exporter_service_name_pkg }}) failed to start.
+              
+              Service Status:
+              {{ node_exporter_pkg_status_output.stdout | default('N/A') | indent(2) }}
+              
+              Service State:
+              - Active: {{ node_exporter_pkg_service_status.status.ActiveState | default('unknown') }}
+              - SubState: {{ node_exporter_pkg_service_status.status.SubState | default('unknown') }}
+              
+              Journal Logs (last 50 lines):
+              {{ node_exporter_journal_logs.stdout | default('N/A') | indent(2) }}
+              
+              Port Check:
+              - Port 9100: {{ port_9100_check.stdout | default('Not in use') }}
+              
+              Binary Check:
+              - Binary path: {{ node_exporter_package_binary_path }}
+              - Binary exists: {{ node_exporter_binary_check.stat.exists | default(false) }}
+              
+              Other Node Exporter Services:
+              {{ other_node_exporter_services.stdout | default('None found') | indent(2) }}
+              
+              Troubleshooting Steps:
+              1. Check service status: systemctl status {{ node_exporter_service_name_pkg }}
+              2. Check logs: journalctl -u {{ node_exporter_service_name_pkg }} -n 50
+              3. Check if port 9100 is in use: ss -tlnp | grep :9100
+              4. Try manual start: systemctl start {{ node_exporter_service_name_pkg }}
+              5. If port conflict, stop conflicting service or change node_exporter_port
+          ignore_errors: true
+      when:
+        - prometheus_exporter_install_node | default(true)
+        - node_exporter_package_installed
+        - node_exporter_pkg_start_result is defined
+        - node_exporter_pkg_start_result.failed | default(false)
+        - node_exporter_pkg_service_status.status.ActiveState | default('inactive') != 'active'
+
+    - name: Determine node exporter effective service attributes
+      set_fact:
+        node_exporter_effective_service: "{{ node_exporter_tar_installed | ternary('node_exporter', node_exporter_service_name_pkg) }}"
+        node_exporter_effective_binary: "{{ node_exporter_tar_installed | ternary(node_exporter_binary_path, node_exporter_package_binary_path) }}"
+      when: node_exporter_tar_installed or node_exporter_package_installed
+
+    - name: Determine postgres exporter effective service attributes
+      set_fact:
+        postgres_exporter_effective_service: "{{ postgres_exporter_tar_installed | ternary('postgres_exporter', postgres_exporter_service_name_pkg) }}"
+        postgres_exporter_effective_binary: "{{ postgres_exporter_tar_installed | ternary(postgres_exporter_binary_path, postgres_exporter_package_binary_path) }}"
+      when: postgres_exporter_tar_installed or postgres_exporter_package_installed
+
+    - name: Determine haproxy exporter effective service attributes
+      set_fact:
+        haproxy_exporter_effective_service: "{{ haproxy_exporter_tar_installed | default(false) | ternary('haproxy_exporter', haproxy_exporter_service_names[ansible_os_family | lower] | default(haproxy_exporter_service_names['default'])) }}"
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - (haproxy_exporter_tar_installed | default(false) or haproxy_exporter_package_installed | default(false))
+
+    - name: Configure postgres exporter environment file (package install)
+      copy:
+        dest: "{{ postgres_exporter_env_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          DATA_SOURCE_NAME={{ postgres_exporter_data_source }}
+          {% if postgres_exporter_custom_queries %}
+          PG_EXPORTER_EXTEND_QUERY_PATH={{ postgres_exporter_custom_query_path }}
+          {% endif %}
+      notify: Restart postgres exporter
+      when: 
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_package_installed
+
+    # Package install: override so node_exporter listens on 0.0.0.0:9100 (Prometheus scrapes from other hosts).
+    # Same pattern as postgres_exporter: ExecStart= reset then full ExecStart; flush_handlers so reload runs before start.
+    - name: Ensure systemd override directory exists for node exporter (package install)
+      file:
+        path: "/etc/systemd/system/{{ node_exporter_effective_service }}.service.d"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - node_exporter_effective_service is defined
+        - node_exporter_package_installed
+
+    - name: Install override for node exporter (package install, 0.0.0.0:9100)
+      copy:
+        dest: "/etc/systemd/system/{{ node_exporter_effective_service }}.service.d/override.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Service]
+          User={{ node_exporter_service_user }}
+          Group={{ node_exporter_service_group }}
+          ExecStart=
+          ExecStart={{ node_exporter_effective_binary }} {{ node_exporter_flags }}
+      notify:
+        - Systemd daemon reload
+        - Restart node exporter
+      when:
+        - node_exporter_effective_service is defined
+        - node_exporter_package_installed
+      register: node_exporter_override
+
+    - name: Flush handlers so systemd reload happens before node exporter start
+      meta: flush_handlers
+      when: node_exporter_override is defined and node_exporter_override.changed
+
+    - name: Ensure postgres exporter custom query directory exists
+      file:
+        path: "{{ postgres_exporter_custom_query_path | dirname }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0755"
+      when: 
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_custom_queries
+
+    - name: Deploy postgres exporter custom queries
+      template:
+        src: postgres_custom_queries.yml.j2
+        dest: "{{ postgres_exporter_custom_query_path }}"
+        owner: prometheus
+        group: prometheus
+        mode: "0644"
+      when: 
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_custom_queries
+      notify: Restart postgres exporter
+      register: postgres_exporter_custom_queries_deployed
+
+    - name: Reload systemd daemon after custom queries deployment (tarball only)
+      become: yes
+      systemd:
+        daemon_reload: yes
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_tar_installed
+        - postgres_exporter_custom_queries
+        - postgres_exporter_custom_queries_deployed is defined
+        - postgres_exporter_custom_queries_deployed.changed | default(false)
+
+    - name: Ensure postgres exporter is restarted after custom queries deployment (tarball only)
+      become: yes
+      systemd:
+        name: "{{ postgres_exporter_effective_service | default('postgres_exporter') }}"
+        state: restarted
+        enabled: yes
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_tar_installed
+        - postgres_exporter_custom_queries
+        - postgres_exporter_custom_queries_deployed is defined
+        - postgres_exporter_custom_queries_deployed.changed | default(false)
+        - ansible_system != 'Darwin'
+
+    - name: Force restart postgres exporter if custom queries are enabled (tarball only)
+      become: yes
+      systemd:
+        name: "{{ postgres_exporter_effective_service | default('postgres_exporter') }}"
+        state: restarted
+        enabled: yes
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_tar_installed
+        - postgres_exporter_custom_queries
+        - ansible_system != 'Darwin'
+
+    # Package install: drop-in must reset ExecStart (empty line) then set new ExecStart to avoid BadUnitSetting.
+    - name: Ensure postgres exporter systemd override directory exists (package install)
+      file:
+        path: "/etc/systemd/system/{{ postgres_exporter_effective_service }}.service.d"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_package_installed
+
+    - name: Install override for postgres exporter (package install)
+      copy:
+        dest: "/etc/systemd/system/{{ postgres_exporter_effective_service }}.service.d/override.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Service]
+          ExecStart=
+          ExecStart={{ (postgres_exporter_effective_binary | default(postgres_exporter_package_binary_path)) | trim }} --web.listen-address={{ (postgres_exporter_listen_address | default('0.0.0.0')) | trim }}:{{ postgres_exporter_port }}
+          Environment="DATA_SOURCE_NAME={{ (postgres_exporter_data_source | replace('"', '\\"') | replace('\n', ' ') | trim) }}"
+          {% if postgres_exporter_custom_queries %}
+          Environment="PG_EXPORTER_EXTEND_QUERY_PATH={{ (postgres_exporter_custom_query_path | replace('\n', ' ') | trim) }}"
+          {% endif %}
+      notify:
+        - Systemd daemon reload
+        - Restart postgres exporter
+      when:
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_package_installed
+      register: pg_exporter_override
+
+    - name: Flush handlers so systemd reload happens before service start
+      meta: flush_handlers
+      when: pg_exporter_override is defined and pg_exporter_override.changed
+
+    - name: Ensure postgres exporter service (tarball install) is enabled
+      systemd:
+        name: postgres_exporter
+        enabled: yes
+        state: started
+      when: 
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_tar_installed
+
+    - name: Ensure postgres exporter package service is enabled
+      systemd:
+        name: "{{ postgres_exporter_service_name_pkg }}"
+        enabled: yes
+        state: started
+      when: 
+        - prometheus_exporter_install_postgres | default(false)
+        - postgres_exporter_package_installed
+
+    # HAProxy Exporter installation
+    - name: Define haproxy exporter archive paths for tarball installations
+      set_fact:
+        haproxy_exporter_archive_path: "/tmp/haproxy_exporter-{{ haproxy_exporter_version }}.linux-{{ exporter_arch }}.tar.gz"
+        haproxy_exporter_extract_path: "/tmp/haproxy_exporter-{{ haproxy_exporter_version }}"
+        haproxy_exporter_package_installed: false
+        haproxy_exporter_tar_installed: false
+      when: prometheus_exporter_install_haproxy | default(false)
+
+    - name: Initialise haproxy exporter installation flags (ensure always defined)
+      set_fact:
+        haproxy_exporter_package_installed: "{{ haproxy_exporter_package_installed | default(false) }}"
+        haproxy_exporter_tar_installed: "{{ haproxy_exporter_tar_installed | default(false) }}"
+
+    - name: Attempt to install haproxy exporter via package manager
+      package:
+        name: "{{ haproxy_exporter_package_names[ansible_os_family | lower] | default(haproxy_exporter_package_names['default']) }}"
+        state: present
+      register: haproxy_exporter_package_result
+      ignore_errors: true
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - prometheus_exporter_install_method in ['auto', 'package']
+
+    - name: Record haproxy exporter package installation result
+      set_fact:
+        haproxy_exporter_package_installed: "{{ haproxy_exporter_package_result is defined and (haproxy_exporter_package_result.failed is not defined or not haproxy_exporter_package_result.failed) }}"
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - prometheus_exporter_install_method in ['auto', 'package']
+
+    - name: Install haproxy exporter from tarball
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - prometheus_exporter_install_method == 'tar' or (prometheus_exporter_install_method == 'auto' and not haproxy_exporter_package_installed)
+      block:
+        - name: Download haproxy_exporter archive
+          get_url:
+            url: "https://github.com/prometheus/haproxy_exporter/releases/download/v{{ haproxy_exporter_version }}/haproxy_exporter-{{ haproxy_exporter_version }}.linux-{{ exporter_arch }}.tar.gz"
+            dest: "{{ haproxy_exporter_archive_path }}"
+            mode: "0644"
+
+        - name: Ensure haproxy exporter temp directory exists
+          file:
+            path: "{{ haproxy_exporter_extract_path }}"
+            state: directory
+
+        - name: Extract haproxy_exporter binary
+          unarchive:
+            src: "{{ haproxy_exporter_archive_path }}"
+            dest: "{{ haproxy_exporter_extract_path }}"
+            remote_src: yes
+            creates: "{{ haproxy_exporter_extract_path }}/haproxy_exporter-{{ haproxy_exporter_version }}.linux-{{ exporter_arch }}/haproxy_exporter"
+
+        - name: Install haproxy_exporter binary
+          copy:
+            src: "{{ haproxy_exporter_extract_path }}/haproxy_exporter-{{ haproxy_exporter_version }}.linux-{{ exporter_arch }}/haproxy_exporter"
+            dest: "{{ haproxy_exporter_binary_path }}"
+            owner: prometheus
+            group: prometheus
+            mode: "0755"
+            remote_src: yes
+
+        - name: Create haproxy_exporter systemd unit
+          when: ansible_service_mgr | default('systemd') == 'systemd'
+          copy:
+            dest: /etc/systemd/system/haproxy_exporter.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Prometheus HAProxy Exporter
+              Wants=network-online.target haproxy.service
+              After=network-online.target haproxy.service
+
+              [Service]
+              User=prometheus
+              Group=prometheus
+              Type=simple
+              ExecStart={{ haproxy_exporter_binary_path }} --web.listen-address=0.0.0.0:{{ haproxy_exporter_port }} --haproxy.scrape-uri="{{ haproxy_exporter_scrape_uri }}"
+              Restart=on-failure
+
+              [Install]
+              WantedBy=multi-user.target
+          notify: Restart haproxy exporter
+
+        - name: Register haproxy_exporter with OpenRC
+          when: ansible_service_mgr | default('') == 'openrc'
+          copy:
+            dest: /etc/init.d/haproxy_exporter
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/sbin/openrc-run
+              name="haproxy_exporter"
+              command="{{ haproxy_exporter_binary_path }}"
+              command_args="--web.listen-address=0.0.0.0:{{ haproxy_exporter_port }} --haproxy.scrape-uri={{ haproxy_exporter_scrape_uri }}"
+              command_user="prometheus"
+              command_background=true
+              pidfile="/run/haproxy_exporter.pid"
+              depend() { need net; }
+          notify: Restart haproxy exporter openrc
+
+        - name: Mark haproxy exporter tarball installation
+          set_fact:
+            haproxy_exporter_tar_installed: true
+
+    - name: Reload systemd daemon when haproxy exporter custom unit was added
+      systemd:
+        daemon_reload: yes
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - haproxy_exporter_tar_installed
+        - ansible_service_mgr | default('systemd') == 'systemd'
+
+    - name: Ensure haproxy exporter service (tarball install) is enabled
+      systemd:
+        name: haproxy_exporter
+        enabled: yes
+        state: started
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - haproxy_exporter_tar_installed
+        - ansible_service_mgr | default('systemd') == 'systemd'
+
+    - name: Configure packaged haproxy exporter scrape target
+      copy:
+        dest: "{{ '/etc/default/' if (ansible_os_family | lower) == 'debian' else '/etc/sysconfig/' }}{{ haproxy_exporter_service_names[ansible_os_family | lower] | default(haproxy_exporter_service_names['default']) }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          ARGS="--web.listen-address=0.0.0.0:{{ haproxy_exporter_port }} --haproxy.scrape-uri={{ haproxy_exporter_scrape_uri }}"
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - haproxy_exporter_package_installed
+      register: haproxy_exporter_pkg_env
+
+    - name: Ensure haproxy exporter package service is enabled
+      systemd:
+        name: "{{ haproxy_exporter_service_names[ansible_os_family | lower] | default(haproxy_exporter_service_names['default']) }}"
+        enabled: yes
+        state: "{{ 'restarted' if (haproxy_exporter_pkg_env is defined and haproxy_exporter_pkg_env.changed) else 'started' }}"
+      when:
+        - prometheus_exporter_install_haproxy | default(false)
+        - haproxy_exporter_package_installed
+        - ansible_service_mgr | default('systemd') == 'systemd'
+
+    # ================================================================
+    # PgBouncer Exporter Installation
+    # ================================================================
+    - name: Define pgbouncer exporter archive paths for tarball installations
+      set_fact:
+        pgbouncer_exporter_archive_path: "/tmp/pgbouncer_exporter-{{ pgbouncer_exporter_version }}.linux-{{ exporter_arch }}.tar.gz"
+        pgbouncer_exporter_extract_path: "/tmp/pgbouncer_exporter-{{ pgbouncer_exporter_version }}"
+        pgbouncer_exporter_package_installed: false
+        pgbouncer_exporter_tar_installed: false
+      when: prometheus_exporter_install_pgbouncer | default(false) | bool
+
+    - name: Initialise pgbouncer exporter installation flags (ensure always defined)
+      set_fact:
+        pgbouncer_exporter_package_installed: "{{ pgbouncer_exporter_package_installed | default(false) }}"
+        pgbouncer_exporter_tar_installed: "{{ pgbouncer_exporter_tar_installed | default(false) }}"
+
+    # NOTE: Always use tarball for pgbouncer_exporter to avoid package dependency issues
+    # The prometheus-pgbouncer-exporter package has hard systemd dependency on pgbouncer.service
+    - name: Force tarball installation for pgbouncer exporter
+      set_fact:
+        pgbouncer_exporter_package_installed: false
+      when: prometheus_exporter_install_pgbouncer | default(false) | bool
+
+    - name: Install pgbouncer exporter from tarball
+      when:
+        - prometheus_exporter_install_pgbouncer | default(false) | bool
+      block:
+        - name: Download pgbouncer_exporter archive
+          get_url:
+            url: "https://github.com/prometheus-community/pgbouncer_exporter/releases/download/v{{ pgbouncer_exporter_version }}/pgbouncer_exporter-{{ pgbouncer_exporter_version }}.linux-{{ exporter_arch }}.tar.gz"
+            dest: "{{ pgbouncer_exporter_archive_path }}"
+            mode: "0644"
+
+        - name: Ensure pgbouncer exporter temp directory exists
+          file:
+            path: "{{ pgbouncer_exporter_extract_path }}"
+            state: directory
+
+        - name: Extract pgbouncer_exporter binary
+          unarchive:
+            src: "{{ pgbouncer_exporter_archive_path }}"
+            dest: "{{ pgbouncer_exporter_extract_path }}"
+            remote_src: yes
+            creates: "{{ pgbouncer_exporter_extract_path }}/pgbouncer_exporter-{{ pgbouncer_exporter_version }}.linux-{{ exporter_arch }}/pgbouncer_exporter"
+
+        - name: Install pgbouncer_exporter binary
+          copy:
+            src: "{{ pgbouncer_exporter_extract_path }}/pgbouncer_exporter-{{ pgbouncer_exporter_version }}.linux-{{ exporter_arch }}/pgbouncer_exporter"
+            dest: "{{ pgbouncer_exporter_binary_path }}"
+            owner: prometheus
+            group: prometheus
+            mode: "0755"
+            remote_src: yes
+
+        - name: Create pgbouncer_exporter systemd unit
+          when: ansible_service_mgr | default('systemd') == 'systemd'
+          copy:
+            dest: /etc/systemd/system/pgbouncer_exporter.service
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              Description=Prometheus PgBouncer Exporter
+              Wants=network-online.target
+              After=network-online.target
+
+              [Service]
+              User=prometheus
+              Group=prometheus
+              Type=simple
+              ExecStart={{ pgbouncer_exporter_binary_path }} --web.listen-address=0.0.0.0:{{ pgbouncer_exporter_port }} --pgBouncer.connectionString={{ pgbouncer_exporter_connection_string | replace('%', '%%') }}
+              Restart=on-failure
+              RestartSec=5
+
+              [Install]
+              WantedBy=multi-user.target
+          notify: Restart pgbouncer exporter
+
+        - name: Register pgbouncer_exporter with OpenRC
+          when: ansible_service_mgr | default('') == 'openrc'
+          copy:
+            dest: /etc/init.d/pgbouncer_exporter
+            owner: root
+            group: root
+            mode: "0755"
+            content: |
+              #!/sbin/openrc-run
+              name="pgbouncer_exporter"
+              command="{{ pgbouncer_exporter_binary_path }}"
+              command_args="--web.listen-address=0.0.0.0:{{ pgbouncer_exporter_port }} --pgBouncer.connectionString={{ pgbouncer_exporter_connection_string }}"
+              command_user="prometheus"
+              command_background=true
+              pidfile="/run/pgbouncer_exporter.pid"
+              depend() { need net; }
+          notify: Restart pgbouncer exporter openrc
+
+        - name: Mark pgbouncer exporter tarball installation
+          set_fact:
+            pgbouncer_exporter_tar_installed: true
+
+    - name: Reload systemd daemon when pgbouncer exporter custom unit was added
+      systemd:
+        daemon_reload: yes
+      when:
+        - prometheus_exporter_install_pgbouncer | default(false) | bool
+        - pgbouncer_exporter_tar_installed
+        - ansible_service_mgr | default('systemd') == 'systemd'
+
+    - name: Ensure pgbouncer exporter service is enabled and started
+      systemd:
+        name: pgbouncer_exporter
+        enabled: yes
+        state: started
+      when:
+        - prometheus_exporter_install_pgbouncer | default(false) | bool
+        - pgbouncer_exporter_tar_installed | default(false)
+        - ansible_service_mgr | default('systemd') == 'systemd'
+
+    - name: Ensure pgbouncer exporter service is started on OpenRC
+      shell: rc-update add pgbouncer_exporter default || true; rc-service pgbouncer_exporter restart
+      failed_when: false
+      when:
+        - prometheus_exporter_install_pgbouncer | default(false) | bool
+        - pgbouncer_exporter_tar_installed | default(false)
+        - ansible_service_mgr | default('') == 'openrc'
+
+  when: ansible_system != 'Darwin'
+
+- name: Include ClickHouse exporter tasks
+  include_tasks: clickhouse_exporter.yml
+  when:
+    - prometheus_exporter_install_clickhouse | default(false)
+    - ansible_system != 'Darwin'

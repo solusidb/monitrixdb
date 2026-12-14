@@ -1,0 +1,13 @@
+[Unit]
+Description=MongoDB Config Server (dbOne)
+After=network.target
+
+[Service]
+User=mongodb
+Group=mongodb
+ExecStart=/usr/bin/mongod --config /etc/mongod-config.conf
+Restart=always
+LimitNOFILE=64000
+
+[Install]
+WantedBy=multi-user.target

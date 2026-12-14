@@ -1,0 +1,17 @@
+# Galera bootstrap: start mysqld with --wsrep-new-cluster (Percona when mysql@bootstrap not available).
+# Managed by Ansible - process owned by systemd, survives Ansible disconnect.
+[Unit]
+Description=MySQL Galera Bootstrap (first node)
+After=network.target local-fs.target
+
+[Service]
+Type=simple
+User=mysql
+Group=mysql
+ExecStart=/usr/sbin/mysqld --defaults-file={{ mysql_bootstrap_defaults_file }} --user=mysql --wsrep-new-cluster --bind-address=0.0.0.0 --port={{ mysql_port | default(3306) }}
+Restart=no
+LimitNOFILE=65535
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

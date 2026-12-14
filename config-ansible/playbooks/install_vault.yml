@@ -1,0 +1,49 @@
+---
+# Playbook untuk install Vault Server saja
+# Bisa digunakan dengan inventory file untuk install di server terpisah
+#
+# Usage examples:
+#   # Install di server backend
+#   ansible-playbook -i inventory.yml install_vault.yml --limit backend
+#
+#   # Install di server terpisah untuk Vault
+#   ansible-playbook -i inventory.yml install_vault.yml --limit vault
+
+- name: Install Vault Server
+  hosts: all
+  become: yes
+  vars:
+    vault_version: "1.16.0"
+    vault_port: 8200
+    vault_dev_mode: false
+    vault_ui_enabled: true
+
+  roles:
+    - role: vault_server
+      vars:
+        vault_skip_installation: false
+
+  post_tasks:
+    - name: Display installation summary
+      debug:
+        msg: |
+          ============================================
+          Vault Installation Summary for {{ inventory_hostname }}
+          ============================================
+          
+          Vault Server:
+            - Version: {{ vault_version }}
+            - Port: {{ vault_port }}
+            - API URL: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ vault_port }}
+            - UI URL: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ vault_port }}/ui
+            - Status: Check with 'systemctl status vault'
+            - Config: /etc/vault.d/vault.hcl
+            - Data: /opt/vault/data
+          
+          Next Steps:
+            1. Initialize Vault: vault operator init -key-shares=5 -key-threshold=3
+            2. Unseal Vault: vault operator unseal <key> (repeat 3 times)
+            3. Login: vault login <root-token>
+            4. Setup for DBA Tools: ./scripts/vault_bootstrap.sh
+          
+          ============================================

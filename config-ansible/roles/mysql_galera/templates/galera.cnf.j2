@@ -1,0 +1,37 @@
+# Galera Cluster Configuration
+# Generated for {{ inventory_hostname }}
+
+[mysqld]
+# Network binding - must be 0.0.0.0 for cluster communication
+bind-address=0.0.0.0
+port={{ mysql_port | default(3306) }}
+default_storage_engine=InnoDB
+binlog_format=row
+innodb_autoinc_lock_mode=2
+innodb_flush_log_at_trx_commit=0
+# Required for Advisors, Query Performance AI, mysqld_exporter (events_statements_summary_by_digest)
+performance_schema=ON
+{% if mysql_innodb_buffer_pool_size is defined %}
+innodb_buffer_pool_size={{ mysql_innodb_buffer_pool_size }}
+{% endif %}
+
+[galera]
+wsrep_on=ON
+wsrep_provider={{ galera_wsrep_provider | default('/usr/lib/galera/libgalera_smm.so') }}
+wsrep_cluster_name="{{ mysql_galera_cluster_name | default('galera_cluster') }}"
+{% if is_galera_bootstrap_node | default(false) | bool %}
+wsrep_cluster_address="gcomm://"
+{% else %}
+wsrep_cluster_address="{{ wsrep_cluster_address | default('gcomm://') }}"
+{% endif %}
+wsrep_node_address="{{ wsrep_node_address | default((ansible_facts['default_ipv4'] | default({})).get('address', '') | default(inventory_hostname)) }}"
+wsrep_node_name="{{ wsrep_node_name | default('galera-node') }}"
+wsrep_sst_method={{ galera_sst_method | default('rsync') }}
+{% if mysql_sst_user is defined and mysql_sst_password is defined %}
+wsrep_sst_auth="{{ mysql_sst_user }}:{{ mysql_sst_password }}"
+{% elif mysql_root_password is defined %}
+wsrep_sst_auth="{{ mysql_sst_user | default('sst_user') }}:{{ mysql_sst_password | default(mysql_root_password) }}"
+{% endif %}
+binlog_format=row
+default_storage_engine=InnoDB
+innodb_autoinc_lock_mode=2

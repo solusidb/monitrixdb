@@ -1,0 +1,168 @@
+---
+# Perform Point-in-Time Recovery restore
+# Path-aware: stop/start postgresql@VER-main (standalone) or patroni; resolve real data_directory.
+
+- name: Display PITR restore configuration
+  debug:
+    msg: |
+      PITR Restore:
+        Restore type: {{ restore_type | default('time') }}
+        Storage type: {{ storage_type | default('local') }}
+        Storage path: {{ storage_path | default('/var/lib/postgresql/wal_archive') }}
+        Recovery target: {{ recovery_target | default({}) }}
+        Hint version: {{ postgresql_version | default('(auto)') }}
+        Hint data dir: {{ data_directory | default('(auto)') }}
+
+- name: Check if Patroni is managing PostgreSQL
+  become: yes
+  stat:
+    path: /etc/patroni/patroni.yml
+  register: patroni_config
+
+- name: Resolve PostgreSQL major version, data directory, and unit
+  become: yes
+  shell: |
+    set -e
+    HINT_VER="{{ postgresql_version | default('') }}"
+    HINT_DIR="{{ data_directory | default('') }}"
+    VER=""
+    DATADIR=""
+
+    if command -v sudo >/dev/null 2>&1; then
+      DATADIR=$(sudo -u postgres psql -tAc "SHOW data_directory" 2>/dev/null | tr -d '[:space:]' || true)
+    fi
+    if [ -z "$DATADIR" ] && [ -n "$HINT_DIR" ] && [ -d "$HINT_DIR" ]; then
+      DATADIR="$HINT_DIR"
+    fi
+    if [ -z "$DATADIR" ]; then
+      DATADIR=$(ls -d /var/lib/postgresql/*/main 2>/dev/null | head -1 || true)
+    fi
+    if [ -z "$DATADIR" ] && [ -n "$HINT_VER" ]; then
+      DATADIR="/var/lib/postgresql/${HINT_VER}/main"
+    fi
+    if [ -z "$DATADIR" ]; then
+      DATADIR="/var/lib/postgresql/16/main"
+    fi
+
+    if [ -n "$HINT_VER" ]; then
+      VER=$(echo "$HINT_VER" | sed 's/\..*//')
+    fi
+    if [ -z "$VER" ] && echo "$DATADIR" | grep -qE '/[0-9]+/'; then
+      VER=$(echo "$DATADIR" | sed -n 's|.*/\([0-9][0-9]*\)/.*|\1|p')
+    fi
+    if [ -z "$VER" ]; then
+      VER=$(ls /usr/lib/postgresql 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+    fi
+    if [ -z "$VER" ]; then
+      VER="16"
+    fi
+
+    UNIT=""
+    if [ -f /etc/patroni/patroni.yml ]; then
+      UNIT="patroni"
+    elif systemctl list-unit-files "postgresql@${VER}-main.service" 2>/dev/null | grep -q postgresql@; then
+      UNIT="postgresql@${VER}-main"
+    elif systemctl cat "postgresql@${VER}-main" >/dev/null 2>&1; then
+      UNIT="postgresql@${VER}-main"
+    elif systemctl list-units --type=service --all 'postgresql@*' 2>/dev/null | grep -qE "postgresql@[0-9]+-main"; then
+      UNIT=$(systemctl list-units --type=service --all --no-legend 'postgresql@*' 2>/dev/null | awk '{print $1}' | grep -E 'postgresql@[0-9]+-main' | head -1 | sed 's/\.service$//')
+    else
+      UNIT="postgresql"
+    fi
+
+    printf '%s\n%s\n%s\n' "$VER" "$DATADIR" "$UNIT"
+  args:
+    executable: /bin/bash
+  register: pg_pitr_resolve
+  changed_when: false
+
+- name: Set PostgreSQL PITR restore path facts
+  set_fact:
+    pitr_pg_version: "{{ pg_pitr_resolve.stdout_lines[0] | trim }}"
+    postgresql_data_dir: "{{ pg_pitr_resolve.stdout_lines[1] | trim }}"
+    pitr_pg_unit: "{{ pg_pitr_resolve.stdout_lines[2] | trim }}"
+
+- name: Display resolved restore paths
+  debug:
+    msg: "PITR restore unit={{ pitr_pg_unit }} data_directory={{ postgresql_data_dir }} version={{ pitr_pg_version }}"
+
+- name: Stop PostgreSQL / Patroni before recovery
+  become: yes
+  systemd:
+    name: "{{ pitr_pg_unit }}"
+    state: stopped
+  ignore_errors: yes
+  register: pg_stop
+
+- name: Create recovery.signal file
+  become: yes
+  file:
+    path: "{{ postgresql_data_dir }}/recovery.signal"
+    state: touch
+    owner: postgres
+    group: postgres
+    mode: '0600'
+
+- name: Configure recovery target in postgresql.conf
+  become: yes
+  lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^{{ item.key }}"
+    line: "{{ item.key }} = '{{ item.value }}'"
+    state: present
+  loop: "{{ recovery_target | dict2items }}"
+  when: recovery_target is defined and recovery_target | length > 0
+
+- name: Configure restore_command
+  become: yes
+  lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^restore_command"
+    line: "restore_command = '{{ restore_command | default('cp ' + storage_path + '/%f %p') }}'"
+    state: present
+
+- name: Start PostgreSQL / Patroni for recovery
+  become: yes
+  systemd:
+    name: "{{ pitr_pg_unit }}"
+    state: started
+    daemon_reload: yes
+  register: pg_start
+  ignore_errors: yes
+
+- name: Wait for recovery to complete
+  become: yes
+  shell: |
+    for i in $(seq 1 60); do
+      if sudo -u postgres pg_isready -q 2>/dev/null || pg_isready -q 2>/dev/null; then
+        in_recovery=$(sudo -u postgres psql -tAc "SELECT pg_is_in_recovery();" 2>/dev/null | tr -d '[:space:]' || echo "t")
+        if [ "$in_recovery" = "f" ]; then
+          echo "Recovery completed"
+          exit 0
+        fi
+      fi
+      sleep 5
+    done
+    echo "Recovery did not complete in time"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: recovery_status
+  changed_when: false
+
+- name: Display recovery status
+  debug:
+    var: recovery_status.stdout
+
+- name: Clean up recovery target settings
+  become: yes
+  lineinfile:
+    path: "{{ postgresql_data_dir }}/postgresql.conf"
+    regexp: "^{{ item.key }}"
+    state: absent
+  loop: "{{ recovery_target | dict2items }}"
+  when: recovery_target is defined and recovery_target | length > 0
+
+- name: PITR restore completed
+  debug:
+    msg: "Point-in-Time Recovery completed (unit={{ pitr_pg_unit }}, datadir={{ postgresql_data_dir }})"

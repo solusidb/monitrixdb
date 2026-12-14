@@ -1,0 +1,35 @@
+---
+- name: restart postgresql
+  become: yes
+  shell: |
+    set -euo pipefail
+    VER="{{ postgresql_version }}"
+    UNIT="postgresql@${VER}-main"
+    systemctl daemon-reload || true
+    if ! systemctl restart "${UNIT}"; then
+      echo "systemctl restart ${UNIT} failed" >&2
+      systemctl status "${UNIT}" --no-pager -l || true
+      journalctl -u "${UNIT}" --no-pager -n 40 || true
+      LOG="/var/log/postgresql/postgresql-${VER}-main.log"
+      if [ -f "${LOG}" ]; then
+        echo "==== ${LOG} (tail) ====" >&2
+        tail -n 60 "${LOG}" >&2 || true
+      fi
+      # Last-resort: pg_ctlcluster often prints the real postgres error
+      pg_ctlcluster "${VER}" main stop --force 2>/dev/null || true
+      if ! pg_ctlcluster "${VER}" main start; then
+        tail -n 80 "${LOG}" 2>/dev/null >&2 || true
+        exit 1
+      fi
+    fi
+    sleep 1
+    sudo -u postgres /usr/lib/postgresql/${VER}/bin/pg_isready -h 127.0.0.1 -p "{{ postgresql_port }}" || true
+  args:
+    executable: /bin/bash
+
+- name: reload postgresql
+  become: yes
+  systemd:
+    name: "postgresql@{{ postgresql_version }}-main"
+    state: reloaded
+  failed_when: false

@@ -1,0 +1,71 @@
+# Include only what the Docker all-in-one stack needs on the VM.
+# First matching rule wins — put NEVER-SYNC patterns BEFORE broad includes.
+# Used by: scripts/deploy-docker-rsync.sh
+
+# ========== 1) Never sync (anywhere) — MUST be first ==========
+- node_modules/
+- .next/
+- dist/
+- build/
+- coverage/
+- .venv/
+- venv/
+- venv_linux/
+- venv.old/
+- venv*/
+
+- __pycache__/
+- *.pyc
+- *.pyo
+- .pytest_cache/
+- .mypy_cache/
+- .ruff_cache/
+- *.egg-info/
+- .DS_Store
+- .git/
+- .cursor/
+- agent-transcripts/
+- .lab-launch/
+- .tmp_*/
+- *.log
+- *.pid
+- .env
+- .env.save
+- .env.local
+- .env*.local
+- monitoring/prometheus/data/
+- control-plane/backups/
+- backups/
+- docker/ssh/id_rsa
+- docker/ssh/id_ed25519
+- docker/ssh/*.pem
+
+# ========== 2) Include Docker stack ==========
++ /docker-compose.yml
++ /.env.docker.example
++ /.dockerignore
++ /README.md
+
++ /docker/
++ /docker/**
+
++ /control-plane/
++ /control-plane/**
+
++ /frontend/
++ /frontend/**
+
+
++ /config-ansible/
++ /config-ansible/**
+
++ /monitoring/
++ /monitoring/**
+
+# scripts/ — jangan sync ke VM (lab/diagnose/deploy-native).
+# Deploy Docker cukup: docker compose + docker/DEPLOY_VM.md
+# (deploy-docker-rsync.sh tetap di laptop, tidak perlu di server)
+
+# ========== 3) Deny everything else at repo root ==========
+# (docs *.md, lab_*, scripts/, AWSCLIV2.pkg, backups, data, …)
+- /*

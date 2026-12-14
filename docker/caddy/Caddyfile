@@ -1,0 +1,31 @@
+# DNS:
+#   demo.monitrixdb.com → VM IP  (MonitrixDB)
+#
+# Caddy issues Let's Encrypt certs automatically (ports 80/443 open).
+
+{
+	email info@monitrixdb.com
+}
+
+demo.monitrixdb.com {
+	encode gzip
+
+	# Control-plane auth + OpenAPI (Google OAuth callback lives here)
+	handle /auth/* {
+		reverse_proxy api:8000
+	}
+	handle /docs* {
+		reverse_proxy api:8000
+	}
+	handle /openapi.json {
+		reverse_proxy api:8000
+	}
+	handle /redoc* {
+		reverse_proxy api:8000
+	}
+
+	# Next.js UI (rewrites /api/* → api:8000 internally)
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

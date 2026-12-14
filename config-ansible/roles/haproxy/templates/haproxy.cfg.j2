@@ -1,0 +1,177 @@
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    timeout connect 5000ms
+    timeout client 50000ms
+    timeout server 50000ms
+    option log-health-checks
+
+{% if db_engine | default('postgresql') in ['mysql', 'mariadb', 'galera'] or use_mysql_backends | default(false) %}
+# ============================================================
+# Architecture: HAProxy → MySQL / MariaDB / Galera
+# ============================================================
+# Galera is multi-master: round-robin all nodes with TCP checks.
+# ============================================================
+
+frontend mysql_frontend
+    bind *:{{ haproxy_port | default(3306) }}
+    mode tcp
+    default_backend mysql_backend
+
+backend mysql_backend
+    mode tcp
+    balance {{ haproxy_balance | default('roundrobin') }}
+    option tcp-check
+    default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+{% if mysql_backends is defined and mysql_backends is iterable and mysql_backends|length > 0 %}
+{% for backend in mysql_backends %}
+{% if backend is string and ':' in backend %}
+{% set backend_host = backend.split(':')[0] %}
+{% set backend_port = backend.split(':')[1] %}
+    server mysql{{ loop.index }} {{ backend_host }}:{{ backend_port }} check
+{% else %}
+    server mysql{{ loop.index }} {{ backend }}:{{ mysql_port | default(3306) }} check
+{% endif %}
+{% endfor %}
+{% elif pg_backends is defined and pg_backends is iterable and pg_backends|length > 0 %}
+{# fallback: reuse pg_backends list shape (host:port) for mysql too #}
+{% for backend in pg_backends %}
+{% if backend is string and ':' in backend %}
+{% set backend_host = backend.split(':')[0] %}
+{% set backend_port = backend.split(':')[1] %}
+    server mysql{{ loop.index }} {{ backend_host }}:{{ backend_port }} check
+{% else %}
+    server mysql{{ loop.index }} {{ backend }}:{{ mysql_port | default(3306) }} check
+{% endif %}
+{% endfor %}
+{% else %}
+    server placeholder 127.0.0.1:3306 check disabled
+{% endif %}
+
+{% elif use_pgbouncer | default(false) %}
+# ============================================================
+# Architecture: HAProxy → PgBouncer → PostgreSQL (Recommended)
+# ============================================================
+# Benefits:
+#   - Connection pooling via PgBouncer
+#   - High availability via HAProxy
+#   - Single entry point for applications
+# ============================================================
+
+# Primary Frontend (Read/Write) - Routes to PgBouncer
+frontend pg_primary_frontend
+    bind *:{{ haproxy_port | default(5432) }}
+    default_backend pgbouncer_backend
+
+# PgBouncer Backend
+backend pgbouncer_backend
+    option tcp-check
+    balance roundrobin
+{% if pgbouncer_host is defined and pgbouncer_host != '127.0.0.1' and pgbouncer_host != 'localhost' %}
+    # PgBouncer on external host
+    server pgbouncer_main {{ pgbouncer_host }}:{{ pgbouncer_port | default(6432) }} check inter 3s fall 3 rise 2
+{% else %}
+    # PgBouncer on local host (same server as HAProxy)
+    server pgbouncer_local 127.0.0.1:{{ pgbouncer_port | default(6432) }} check inter 3s fall 3 rise 2
+{% endif %}
+
+# Read-Only Frontend - For read replicas (optional)
+frontend pg_readonly_frontend
+    bind *:{{ haproxy_readonly_port | default(5433) }}
+    default_backend pgbouncer_readonly_backend
+
+# Read-Only Backend (also via PgBouncer for pooling)
+backend pgbouncer_readonly_backend
+    option tcp-check
+    balance roundrobin
+{% if pgbouncer_host is defined and pgbouncer_host != '127.0.0.1' and pgbouncer_host != 'localhost' %}
+    server pgbouncer_main {{ pgbouncer_host }}:{{ pgbouncer_port | default(6432) }} check inter 3s fall 3 rise 2
+{% else %}
+    server pgbouncer_local 127.0.0.1:{{ pgbouncer_port | default(6432) }} check inter 3s fall 3 rise 2
+{% endif %}
+
+{% else %}
+# ============================================================
+# Architecture: HAProxy → PostgreSQL (Direct)
+# ============================================================
+# Use when PgBouncer is not available
+# HAProxy provides HA and failover, but no connection pooling
+# ============================================================
+
+# Primary Frontend (Read/Write)
+frontend pg_primary_frontend
+    bind *:{{ haproxy_port | default(5432) }}
+    default_backend pg_primary_backend
+
+# Primary Backend - Uses Patroni health check to find leader
+backend pg_primary_backend
+    option tcp-check
+    # Use Patroni REST API to check for primary/leader
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+{% if pg_backends is defined and pg_backends is iterable and pg_backends|length > 0 %}
+{% for backend in pg_backends %}
+{% if backend is string and ':' in backend %}
+{% set backend_host = backend.split(':')[0] %}
+{% set backend_port = backend.split(':')[1] %}
+    server pg{{ loop.index }} {{ backend_host }}:{{ backend_port }} check port {{ patroni_rest_port | default(8008) }}
+{% else %}
+    server pg{{ loop.index }} {{ backend }}:{{ postgresql_port | default(5432) }} check port {{ patroni_rest_port | default(8008) }}
+{% endif %}
+{% endfor %}
+{% else %}
+    # No backends configured yet
+    server placeholder 127.0.0.1:5432 check disabled
+{% endif %}
+
+# Read-Only Frontend
+frontend pg_readonly_frontend
+    bind *:{{ haproxy_readonly_port | default(5433) }}
+    default_backend pg_replica_backend
+
+# Replica Backend - Uses Patroni REST API to find replicas
+backend pg_replica_backend
+    option tcp-check
+    # Use Patroni REST API to check for replica
+    option httpchk GET /replica
+    http-check expect status 200
+    balance roundrobin
+    default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+{% if pg_backends is defined and pg_backends is iterable and pg_backends|length > 0 %}
+{% for backend in pg_backends %}
+{% if backend is string and ':' in backend %}
+{% set backend_host = backend.split(':')[0] %}
+{% set backend_port = backend.split(':')[1] %}
+    server pg{{ loop.index }} {{ backend_host }}:{{ backend_port }} check port {{ patroni_rest_port | default(8008) }}
+{% else %}
+    server pg{{ loop.index }} {{ backend }}:{{ postgresql_port | default(5432) }} check port {{ patroni_rest_port | default(8008) }}
+{% endif %}
+{% endfor %}
+{% else %}
+    # No backends configured yet
+    server placeholder 127.0.0.1:5432 check disabled
+{% endif %}
+
+{% endif %}
+
+# HAProxy Stats Dashboard
+listen stats
+    mode http
+    bind *:8404
+    stats enable
+    stats uri /stats
+    stats refresh 10s
+    stats admin if TRUE

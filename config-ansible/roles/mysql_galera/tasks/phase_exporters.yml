@@ -1,0 +1,187 @@
+---
+# FASE EXPORTERS: Install node_exporter and mysqld_exporter for Prometheus monitoring
+# Enables Health Score and AI Anomaly Detection for Galera clusters
+
+# ============================================
+# Node exporter (system metrics)
+# ============================================
+- name: "[EXPORTERS] Include prometheus_exporters role for node_exporter"
+  include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: false
+    postgres_exporter_enabled: false
+  tags: [exporters]
+
+# ============================================
+# mysqld_exporter uses monitoring user (created in phase_monitoring_management; includes monitoring@localhost)
+# ============================================
+
+# ============================================
+# Install mysqld_exporter binary and service
+# ============================================
+- name: "[EXPORTERS] Determine MySQL exporter architecture"
+  set_fact:
+    mysql_exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Set MySQL exporter version and paths"
+  set_fact:
+    mysql_exporter_version: "0.15.1"
+    mysql_exporter_port: "{{ mysql_exporter_port | default(9104) }}"
+    mysql_exporter_binary_path: /usr/local/bin/mysqld_exporter
+    mysql_exporter_download_url: "https://github.com/prometheus/mysqld_exporter/releases/download/v0.15.1/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}.tar.gz"
+    mysql_exporter_archive_path: "/tmp/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}.tar.gz"
+    mysql_exporter_extract_path: "/tmp/mysqld_exporter-0.15.1"
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Create MySQL exporter extract directory"
+  become: yes
+  file:
+    path: "{{ mysql_exporter_extract_path }}"
+    state: directory
+    mode: "0755"
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Download MySQL exporter"
+  become: yes
+  get_url:
+    url: "{{ mysql_exporter_download_url }}"
+    dest: "{{ mysql_exporter_archive_path }}"
+    mode: "0644"
+    timeout: 60
+  register: mysql_exporter_download
+  retries: 3
+  delay: 15
+  until: mysql_exporter_download is succeeded
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Extract MySQL exporter"
+  become: yes
+  unarchive:
+    src: "{{ mysql_exporter_archive_path }}"
+    dest: "{{ mysql_exporter_extract_path }}"
+    remote_src: yes
+    creates: "{{ mysql_exporter_extract_path }}/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}/mysqld_exporter"
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Install MySQL exporter binary"
+  become: yes
+  copy:
+    src: "{{ mysql_exporter_extract_path }}/mysqld_exporter-0.15.1.linux-{{ mysql_exporter_arch }}/mysqld_exporter"
+    dest: "{{ mysql_exporter_binary_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    remote_src: yes
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Create prometheus home directory"
+  become: yes
+  file:
+    path: /var/lib/prometheus
+    state: directory
+    owner: prometheus
+    group: prometheus
+    mode: "0755"
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Create .my.cnf for prometheus user (monitoring user for mysqld_exporter)"
+  become: yes
+  copy:
+    dest: /var/lib/prometheus/.my.cnf
+    owner: prometheus
+    group: prometheus
+    mode: "0600"
+    content: |
+      [client]
+      user=monitoring
+      password="{{ mysql_monitoring_password | replace('\\', '\\\\') | replace('"', '\\"') }}"
+      host=127.0.0.1
+      port={{ mysql_port | default(3306) }}
+  no_log: true
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_monitoring_password is defined
+  tags: [exporters]
+
+- name: "[EXPORTERS] Ensure mysql_exporter_port is set (never use 0; default 9104)"
+  set_fact:
+    mysql_exporter_port_effective: "{{ (raw_port | int) if (raw_port | int) > 0 else 9104 }}"
+  vars:
+    raw_port: "{{ mysql_exporter_port | default(9104) }}"
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Ensure prometheus user exists for mysqld_exporter"
+  become: yes
+  user:
+    name: prometheus
+    system: yes
+    shell: /usr/sbin/nologin
+    create_home: no
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Create MySQL exporter systemd unit"
+  become: yes
+  copy:
+    dest: /etc/systemd/system/mysqld_exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Prometheus MySQL Exporter
+      Wants=network-online.target {{ mysql_service_name }}.service
+      After=network-online.target {{ mysql_service_name }}.service
+
+      [Service]
+      User=prometheus
+      Group=prometheus
+      Type=simple
+      WorkingDirectory=/var/lib/prometheus
+      ExecStart={{ mysql_exporter_binary_path }} --config.my-cnf=/var/lib/prometheus/.my.cnf --web.listen-address=:{{ mysql_exporter_port_effective }}
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart mysqld_exporter
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Reload systemd daemon"
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Ensure MySQL exporter service is enabled and started"
+  become: yes
+  systemd:
+    name: mysqld_exporter
+    enabled: yes
+    state: started
+  register: mysqld_exporter_start
+  ignore_errors: true
+  when: mysql_galera_cluster | default(false) | bool
+  tags: [exporters]
+
+- name: "[EXPORTERS] Warn if mysqld_exporter failed to start"
+  debug:
+    msg: "WARNING [{{ inventory_hostname }}]: mysqld_exporter failed to start. Ensure MySQL is listening and fix manually: systemctl start mysqld_exporter"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysqld_exporter_start is defined
+    - mysqld_exporter_start.failed | default(false)
+  tags: [exporters]

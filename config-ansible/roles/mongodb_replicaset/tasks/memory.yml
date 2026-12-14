@@ -1,0 +1,48 @@
+---
+# 0 means size WiredTiger cache from free RAM on this node. Any other value is kept.
+# Matches control-plane Auto Tune: ~25% of safe RAM under 4 GB (max 1 GB), else ~50% (max 8 GB).
+
+- name: Read node memory for WiredTiger cache
+  become: yes
+  shell: |
+    python3 - <<'PY'
+    import pathlib
+    total_kb = avail_kb = 0
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "MemTotal:":
+            total_kb = int(parts[1])
+        elif parts[0] == "MemAvailable:":
+            avail_kb = int(parts[1])
+    total_gb = total_kb / 1024 / 1024
+    avail_gb = avail_kb / 1024 / 1024
+    safe = min(total_gb * 0.70, avail_gb * 0.80)
+    if total_gb < 4 or avail_gb < 1:
+        cache = min(1.0, max(0.25, safe * 0.25))
+    else:
+        cache = min(8.0, max(0.5, safe * 0.50))
+    cap = max(0.25, avail_gb - 0.5)
+    if cache > cap:
+        cache = cap
+    print(f"{cache:.2f}")
+    PY
+  args:
+    executable: /bin/bash
+  register: mongodb_cache_calc
+  changed_when: false
+  failed_when: false
+  when: (mongodb_wiredtiger_cache_size_gb | default(0) | float) == 0
+
+- name: Apply RAM-based WiredTiger cacheSizeGB
+  ansible.builtin.set_fact:
+    mongodb_wiredtiger_cache_size_gb: "{{ mongodb_cache_calc.stdout | trim }}"
+  when:
+    - (mongodb_wiredtiger_cache_size_gb | default(0) | float) == 0
+    - mongodb_cache_calc.stdout | default('') | trim | length > 0
+
+- name: Show WiredTiger cache size for this node
+  debug:
+    msg: "WiredTiger cacheSizeGB={{ mongodb_wiredtiger_cache_size_gb }} (sized from free RAM on this node)"
+  when: (mongodb_wiredtiger_cache_size_gb | default(0) | float) > 0

@@ -1,0 +1,48 @@
+---
+- name: Install node exporter
+  package:
+    name: prometheus-node-exporter
+    state: present
+
+- name: Ensure node exporter is running
+  service:
+    name: prometheus-node-exporter
+    state: started
+    enabled: true
+
+- name: Install postgres exporter (if applicable)
+  package:
+    name: prometheus-postgres-exporter
+    state: present
+  when: ansible_facts['pkg_mgr'] is defined
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

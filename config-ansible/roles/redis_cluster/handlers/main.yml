@@ -1,0 +1,39 @@
+---
+- name: Restart Redis
+  become: yes
+  systemd:
+    name: redis-server
+    state: restarted
+    daemon_reload: yes
+
+- name: Reload systemd
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

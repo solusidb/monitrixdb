@@ -1,0 +1,45 @@
+---
+- name: Restart Redis
+  become: yes
+  systemd:
+    name: redis-server
+    state: restarted
+    daemon_reload: yes
+
+- name: Reload systemd
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Reload Redis
+  become: yes
+  shell: |
+    redis-cli -p {{ redis_port | default(6379) }} {% if redis_password is defined and redis_password != '' %}-a {{ redis_password }}{% endif %} CONFIG REWRITE
+  ignore_errors: yes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

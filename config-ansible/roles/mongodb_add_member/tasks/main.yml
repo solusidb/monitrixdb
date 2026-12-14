@@ -1,0 +1,85 @@
+---
+# Register new hosts on an existing MongoDB replica set primary.
+# Never initiate with only the new members — that yields:
+# "No host described in new configuration ... maps to this node".
+
+- name: Require new members list
+  assert:
+    that:
+      - mongodb_new_members is defined
+      - mongodb_new_members | length > 0
+    fail_msg: "mongodb_new_members must list host:port values to add"
+
+- name: Add members or initiate the replica set
+  become: yes
+  shell: |
+    mongosh --port {{ mongodb_port | default(27017) }} --quiet --eval '
+    const newMembers = {{ mongodb_new_members | to_json }};
+    const name = {{ mongodb_repl_set_name | default("rs0") | to_json }};
+    const primaryHost = {{ (mongodb_primary_host | default("")) | to_json }};
+    const primaryPort = {{ mongodb_port | default(27017) | int }};
+
+    function addOne(host) {
+      try { rs.add(host); }
+      catch (err) {
+        const text = String(err);
+        if (text.indexOf("already a member") === -1) { throw err; }
+      }
+    }
+
+    function selfHost() {
+      if (primaryHost && String(primaryHost).indexOf(":") !== -1) {
+        return String(primaryHost);
+      }
+      if (primaryHost) {
+        return String(primaryHost) + ":" + primaryPort;
+      }
+      return null;
+    }
+
+    let status = null;
+    try {
+      status = rs.status();
+    } catch (err) {
+      status = null;
+    }
+
+    if (status && status.ok) {
+      newMembers.forEach(addOne);
+      print("added_to_existing_rs");
+    } else {
+      const self = selfHost();
+      if (!self) {
+        throw new Error(
+          "Replica set is not initialized and mongodb_primary_host was not provided; refusing to initiate with only new members."
+        );
+      }
+      const hosts = [self];
+      newMembers.forEach(function (h) {
+        if (hosts.indexOf(h) === -1) { hosts.push(h); }
+      });
+      const config = {
+        _id: name,
+        members: hosts.map(function (host, index) { return { _id: index, host: host }; })
+      };
+      try {
+        const initiated = rs.initiate(config);
+        if (initiated.ok !== 1) { throw new Error(JSON.stringify(initiated)); }
+        print("initiated_rs:" + JSON.stringify(hosts));
+      } catch (err) {
+        const text = String(err);
+        if (text.indexOf("already initialized") !== -1) {
+          newMembers.forEach(addOne);
+          print("added_after_already_initialized");
+        } else {
+          throw err;
+        }
+      }
+    }
+    '
+  register: mongodb_add_member_result
+  changed_when: true
+
+- name: Show add-member result
+  debug:
+    var: mongodb_add_member_result.stdout

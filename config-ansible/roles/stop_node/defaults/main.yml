@@ -1,0 +1,5 @@
+---
+# Common defaults
+stop_exporters: false
+stop_node_exporter: false
+

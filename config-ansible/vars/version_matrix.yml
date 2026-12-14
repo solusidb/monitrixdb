@@ -1,0 +1,947 @@
+# ============================================================================
+# VERSION MATRIX CONFIGURATION
+# ============================================================================
+# This file centralizes all OS and database version compatibility information.
+# Update this file when:
+#   - New OS version is released (Ubuntu, Debian, RHEL, etc.)
+#   - New database version is released (PostgreSQL, MariaDB, Redis)
+#   - Old OS/database version reaches EOL and should be deprecated
+#
+# Last Updated: 2026-10-02
+#
+# SSOT for:
+#   - OS ↔ DB compatibility (provisioning warnings)
+#   - Create Cluster technology / vendor / version dropdowns (via control-plane API)
+#   - Engine version validation on create/upgrade
+#
+# After editing: POST /clusters/version-matrix/reload (or restart API)
+# Docs for repo URLs: config-ansible/DATABASE_REPOS_AND_VERSIONS.md
+# ============================================================================
+
+# ============================================================================
+# OS VERSION SUPPORT MATRIX
+# ============================================================================
+# Status values:
+#   - supported: Fully supported, recommended for production
+#   - limited: Supported but may require workarounds (e.g., no vendor repo)
+#   - deprecated: Will be removed in future release, show warning
+#   - unsupported: Not supported, will fail with error
+# ============================================================================
+
+os_support_matrix:
+  ubuntu:
+    # LTS versions (recommended)
+    "26.04":
+      codename: "resolute"
+      status: "supported"
+      eol_date: "2031-04"
+      notes: "Latest LTS (Resolute Raccoon), recommended for new deployments"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+    "24.04":
+      codename: "noble"
+      status: "supported"
+      eol_date: "2029-04"
+      notes: "LTS, widely used"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+    "22.04":
+      codename: "jammy"
+      status: "supported"
+      eol_date: "2027-04"
+      notes: "LTS, still supported"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+    "20.04":
+      codename: "focal"
+      status: "deprecated"
+      eol_date: "2025-04"
+      notes: "Standard support ended April 2025"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+      deprecation_warning: "Ubuntu 20.04 standard support ended in April 2025. Use 24.04 or 26.04 LTS."
+    
+    # Interim releases (EOL)
+    "25.10":
+      codename: "questing"
+      status: "deprecated"
+      eol_date: "2026-07"
+      notes: "Questing Quokka. Standard support ended July 2026"
+      pgdg_supported: false
+      mariadb_repo_supported: false
+      fallback_codename: "resolute"
+      deprecation_warning: "Ubuntu 25.10 reached EOL in July 2026. Upgrade to 26.04 LTS."
+    "25.04":
+      codename: "plucky"
+      status: "deprecated"
+      eol_date: "2026-01"
+      notes: "Plucky Puffin. Standard support ended January 2026"
+      pgdg_supported: false
+      mariadb_repo_supported: false
+      fallback_codename: "noble"
+      deprecation_warning: "Ubuntu 25.04 reached EOL in January 2026. Upgrade to 26.04 LTS."
+    "24.10":
+      codename: "oracular"
+      status: "deprecated"
+      eol_date: "2025-07"
+      notes: "Non-LTS, EOL reached"
+      pgdg_supported: false
+      mariadb_repo_supported: false
+      fallback_codename: "noble"
+      deprecation_warning: "Ubuntu 24.10 reached EOL in July 2025."
+    
+    # Deprecated versions (show warning)
+    "18.04":
+      codename: "bionic"
+      status: "deprecated"
+      eol_date: "2023-04"
+      notes: "EOL reached, upgrade recommended"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+      deprecation_warning: "Ubuntu 18.04 has reached EOL. Please upgrade to 24.04 or 26.04."
+
+  debian:
+    "13":
+      codename: "trixie"
+      status: "supported"
+      eol_date: "2030-06"
+      notes: "Current stable since August 2025, recommended"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+    "12":
+      codename: "bookworm"
+      status: "supported"
+      eol_date: "2028-06"
+      notes: "Oldstable, still supported"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+    "11":
+      codename: "bullseye"
+      status: "deprecated"
+      eol_date: "2026-08"
+      notes: "LTS ended August 2026"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+      deprecation_warning: "Debian 11 reached EOL in August 2026. Use Debian 12 or 13."
+    "10":
+      codename: "buster"
+      status: "deprecated"
+      eol_date: "2024-06"
+      notes: "EOL reached"
+      pgdg_supported: true
+      mariadb_repo_supported: true
+      deprecation_warning: "Debian 10 has reached EOL. Please upgrade to Debian 12 or 13."
+
+  rhel:
+    "10":
+      status: "supported"
+      eol_date: "2035-05"
+      notes: "Current major version (released May 2025), recommended"
+    "9":
+      status: "supported"
+      eol_date: "2032-05"
+      notes: "Previous major, still supported"
+    "8":
+      status: "supported"
+      eol_date: "2029-05"
+      notes: "Widely used in enterprise"
+    "7":
+      status: "deprecated"
+      eol_date: "2024-06"
+      deprecation_warning: "RHEL 7 has reached EOL. Please upgrade to RHEL 8 or 9."
+
+  rocky:
+    "10":
+      status: "supported"
+      eol_date: "2035-05"
+      notes: "RHEL 10 compatible"
+    "9":
+      status: "supported"
+      eol_date: "2032-05"
+      notes: "RHEL 9 compatible"
+    "8":
+      status: "supported"
+      eol_date: "2029-05"
+      notes: "RHEL 8 compatible"
+
+  almalinux:
+    "10":
+      status: "supported"
+      eol_date: "2035-05"
+      notes: "RHEL 10 compatible"
+    "9":
+      status: "supported"
+      eol_date: "2032-05"
+      notes: "RHEL 9 compatible"
+    "8":
+      status: "supported"
+      eol_date: "2029-05"
+      notes: "RHEL 8 compatible"
+
+# ============================================================================
+# CODENAME TO VERSION MAPPING (for fallback)
+# When a codename is not in vendor repository, map to nearest supported
+# ============================================================================
+
+codename_fallback_map:
+  # Ubuntu interim / unknown -> nearest LTS with vendor packages
+  resolute: "resolute"   # 26.04 LTS
+  questing: "resolute"   # 25.10 -> 26.04
+  plucky: "noble"        # 25.04 -> 24.04
+  oracular: "noble"      # 24.10 -> 24.04
+  mantic: "jammy"        # 23.10 -> 22.04
+  lunar: "jammy"         # 23.04 -> 22.04
+  kinetic: "jammy"       # 22.10 -> 22.04
+  impish: "focal"        # 21.10 -> 20.04
+  hirsute: "focal"       # 21.04 -> 20.04
+  groovy: "focal"        # 20.10 -> 20.04
+  
+  # Debian testing/unstable -> current stable
+  forky: "trixie"        # 14 testing -> 13
+  sid: "trixie"          # unstable -> 13
+
+# ============================================================================
+# DATABASE VERSION MATRIX
+# ============================================================================
+
+postgresql_versions:
+  "18":
+    status: "supported"
+    release_date: "2025-09"
+    eol_date: "2030-11"
+    notes: "Latest major version"
+    min_os_requirements:
+      ubuntu: "20.04"
+      debian: "11"
+      rhel: "8"
+    native_package_version:
+      ubuntu_2504: "17"  # Ubuntu 25.04 native has PG 17
+      debian_13: "17"
+  "17":
+    status: "supported"
+    release_date: "2024-09"
+    eol_date: "2029-11"
+    notes: "Recommended for new deployments"
+    min_os_requirements:
+      ubuntu: "20.04"
+      debian: "10"
+      rhel: "8"
+  "16":
+    status: "supported"
+    release_date: "2023-09"
+    eol_date: "2028-11"
+    notes: "Stable, widely used"
+  "15":
+    status: "supported"
+    release_date: "2022-10"
+    eol_date: "2027-11"
+    notes: "Stable"
+  "14":
+    status: "supported"
+    release_date: "2021-09"
+    eol_date: "2026-11"
+    notes: "Approaching EOL"
+  "13":
+    status: "deprecated"
+    release_date: "2020-09"
+    eol_date: "2025-11"
+    notes: "EOL reached November 2025"
+    deprecation_warning: "PostgreSQL 13 reached EOL in November 2025. Upgrade to 16 or newer."
+  "12":
+    status: "deprecated"
+    release_date: "2019-10"
+    eol_date: "2024-11"
+    notes: "EOL reached"
+    deprecation_warning: "PostgreSQL 12 has reached EOL. Please upgrade."
+
+mariadb_versions:
+  "12.3":
+    status: "supported"
+    release_date: "2026-05"
+    eol_date: "2029-06"
+    notes: "Latest LTS, recommended for new deployments"
+    repo_short_version: "12.3"
+  "11.8":
+    status: "supported"
+    release_date: "2025-08"
+    eol_date: "2028-06"
+    notes: "LTS, recommended"
+    repo_short_version: "11.8"
+  "11.4":
+    status: "supported"
+    release_date: "2024-05"
+    eol_date: "2029-05"
+    notes: "LTS, still supported"
+    repo_short_version: "11.4"
+  "11.3":
+    status: "deprecated"
+    release_date: "2024-02"
+    eol_date: "2025-02"
+    notes: "Short-term release, EOL reached"
+    repo_short_version: "11.3"
+    deprecation_warning: "MariaDB 11.3 reached EOL in February 2025. Use 11.8 or 12.3 LTS."
+  "11.2":
+    status: "deprecated"
+    release_date: "2023-11"
+    eol_date: "2024-11"
+    notes: "Short-term release, EOL reached"
+    repo_short_version: "11.2"
+    deprecation_warning: "MariaDB 11.2 has reached EOL. Use 11.8 or 12.3 LTS."
+  "11.1":
+    status: "deprecated"
+    release_date: "2023-08"
+    eol_date: "2024-08"
+    notes: "Short-term release, EOL reached"
+    repo_short_version: "11.1"
+    deprecation_warning: "MariaDB 11.1 has reached EOL. Use 11.8 or 12.3 LTS."
+  "11.0":
+    status: "deprecated"
+    release_date: "2023-06"
+    eol_date: "2024-06"
+    notes: "EOL reached"
+    repo_short_version: "11.0"
+    deprecation_warning: "MariaDB 11.0 has reached EOL. Use 11.8 or 12.3 LTS."
+  "10.11":
+    status: "supported"
+    release_date: "2023-02"
+    eol_date: "2028-02"
+    notes: "LTS, stable"
+    repo_short_version: "10.11"
+  "10.10":
+    status: "deprecated"
+    release_date: "2022-11"
+    eol_date: "2023-11"
+    notes: "Short-term; prefer 10.11 LTS"
+    repo_short_version: "10.10"
+  "10.9":
+    status: "deprecated"
+    release_date: "2022-08"
+    eol_date: "2023-08"
+    notes: "Short-term; prefer 10.11 LTS"
+    repo_short_version: "10.9"
+  "10.8":
+    status: "deprecated"
+    release_date: "2022-05"
+    eol_date: "2023-05"
+    notes: "Legacy short-term release"
+    repo_short_version: "10.8"
+    deprecation_warning: "MariaDB 10.8 is EOL. Prefer 10.11 or 11.4 LTS."
+  "10.6":
+    status: "deprecated"
+    release_date: "2021-07"
+    eol_date: "2026-07"
+    notes: "LTS ended July 2026"
+    repo_short_version: "10.6"
+    deprecation_warning: "MariaDB 10.6 reached EOL in July 2026. Use 10.11, 11.8, or 12.3."
+  "10.5":
+    status: "deprecated"
+    release_date: "2020-06"
+    eol_date: "2025-06"
+    notes: "Approaching EOL"
+    repo_short_version: "10.5"
+    deprecation_warning: "MariaDB 10.5 will reach EOL in June 2025."
+  "10.4":
+    status: "deprecated"
+    release_date: "2019-06"
+    eol_date: "2024-06"
+    notes: "EOL reached"
+    repo_short_version: "10.4"
+    deprecation_warning: "MariaDB 10.4 has reached EOL. Please upgrade."
+
+mysql_versions:
+  "8.4":
+    status: "supported"
+    release_date: "2024-04"
+    eol_date: "2032-04"
+    notes: "LTS, recommended"
+  "8.0":
+    status: "deprecated"
+    release_date: "2018-04"
+    eol_date: "2026-04"
+    notes: "Oracle support ended April 2026"
+    deprecation_warning: "MySQL 8.0 reached EOL in April 2026. Upgrade to 8.4 LTS."
+  "5.7":
+    status: "deprecated"
+    release_date: "2015-10"
+    eol_date: "2023-10"
+    notes: "EOL reached"
+    deprecation_warning: "MySQL 5.7 has reached EOL. Please upgrade to 8.4 LTS."
+
+# Percona Server / PXC uses MySQL-compatible versioning
+percona_versions:
+  "8.4":
+    status: "supported"
+    release_date: "2024-08"
+    eol_date: "2032-04"
+    notes: "LTS, recommended for new PXC / Percona Server deployments"
+  "8.0":
+    status: "deprecated"
+    release_date: "2019-12"
+    eol_date: "2026-04"
+    notes: "Aligned with MySQL 8.0 EOL"
+    deprecation_warning: "Percona 8.0 followed MySQL 8.0 EOL in April 2026. Use 8.4."
+  "5.7":
+    status: "deprecated"
+    release_date: "2015-10"
+    eol_date: "2023-10"
+    notes: "EOL reached"
+    deprecation_warning: "Percona 5.7 has reached EOL. Upgrade to 8.4."
+
+timescaledb_versions:
+  "2.30":
+    status: "supported"
+    release_date: "2026-09"
+    notes: "Current line. 2.30.2 was released 2026-09-29."
+  "2.29":
+    status: "supported"
+    release_date: "2026-07"
+    notes: "Previous stable line"
+  "2.13":
+    status: "deprecated"
+    release_date: "2023-11"
+    notes: "Released November 2023. Use 2.30."
+    deprecation_warning: "TimescaleDB 2.13 is several years old. Use 2.30."
+
+mongodb_versions:
+  "8.0":
+    status: "supported"
+    release_date: "2024-10"
+    notes: "Latest major, recommended"
+  "7.0":
+    status: "deprecated"
+    release_date: "2023-08"
+    notes: "EOL August 2026"
+    deprecation_warning: "MongoDB 7.0 reached EOL in August 2026. Use 8.0."
+  "6.0":
+    status: "deprecated"
+    release_date: "2022-07"
+    notes: "EOL July 2025"
+    deprecation_warning: "MongoDB 6.0 has reached EOL. Use 8.0."
+  "5.0":
+    status: "deprecated"
+    release_date: "2021-07"
+    notes: "EOL reached"
+    deprecation_warning: "MongoDB 5.0 has reached EOL. Use 8.0."
+
+percona_mongodb_versions:
+  "8.0":
+    status: "supported"
+    release_date: "2024-10"
+    notes: "Percona Server for MongoDB 8.0, recommended"
+  "7.0":
+    status: "deprecated"
+    release_date: "2023-08"
+    notes: "EOL August 2026"
+    deprecation_warning: "Percona Server for MongoDB 7.0 reached EOL in August 2026. Use 8.0."
+  "6.0":
+    status: "deprecated"
+    release_date: "2022-07"
+    notes: "EOL"
+    deprecation_warning: "Percona Server for MongoDB 6.0 has reached EOL. Use 8.0."
+  "5.0":
+    status: "deprecated"
+    release_date: "2021-07"
+    notes: "Legacy"
+    deprecation_warning: "Percona Server for MongoDB 5.0 has reached EOL. Use 8.0."
+
+redis_versions:
+  "8.0":
+    status: "supported"
+    release_date: "2025-05"
+    notes: "Latest stable, recommended"
+  "7.4":
+    status: "supported"
+    release_date: "2024-07"
+    notes: "Stable"
+  "7.2":
+    status: "supported"
+    release_date: "2023-08"
+    notes: "Stable"
+  "7.0":
+    status: "supported"
+    release_date: "2022-04"
+    notes: "Stable"
+  "6.2":
+    status: "deprecated"
+    release_date: "2021-02"
+    notes: "Old stable"
+    deprecation_warning: "Redis 6.2 is outdated. Consider upgrading to 8.x."
+
+valkey_versions:
+  "8.0":
+    status: "supported"
+    release_date: "2025-04"
+    notes: "Latest Redis-compatible Valkey, recommended"
+  "7.2":
+    status: "supported"
+    release_date: "2024-04"
+    notes: "Redis-compatible Valkey"
+  "7.0":
+    status: "supported"
+    release_date: "2024-03"
+    notes: "Stable"
+  "6.2":
+    status: "supported"
+    release_date: "2024-03"
+    notes: "Compatible with Redis 6.2 clients"
+
+mssql_versions:
+  "2022":
+    status: "supported"
+    release_date: "2022-11"
+    notes: "SQL Server 2022 on Linux (Ubuntu/RHEL)"
+  "2019":
+    status: "supported"
+    release_date: "2019-11"
+    notes: "SQL Server 2019 on Linux (Ubuntu/RHEL)"
+
+elasticsearch_versions:
+  "8.15.0":
+    status: "supported"
+    release_date: "2024-08"
+    notes: "Elasticsearch 8.15.x recommended"
+  "8.14.0":
+    status: "supported"
+    release_date: "2024-06"
+    notes: "Elasticsearch 8.14.x"
+  "7.17.23":
+    status: "deprecated"
+    release_date: "2024-05"
+    notes: "Legacy 7.17 line"
+    deprecation_warning: "Elasticsearch 7.17 is in maintenance. Prefer 8.x."
+
+clickhouse_versions:
+  "26.8":
+    status: "supported"
+    release_date: "2026-08"
+    notes: "Current LTS, supported through August 2027"
+  "26.3":
+    status: "supported"
+    release_date: "2026-03"
+    notes: "Previous LTS, supported through March 2027"
+  "26.9":
+    status: "supported"
+    release_date: "2026-09"
+    notes: "Current stable, shorter support than the LTS lines"
+  "24.8":
+    status: "deprecated"
+    release_date: "2024-08"
+    notes: "Old LTS. Use 26.8."
+    deprecation_warning: "ClickHouse 24.8 is no longer the current LTS. Use 26.8."
+  "24.3":
+    status: "deprecated"
+    release_date: "2024-03"
+    notes: "Old LTS. Use 26.3 or 26.8."
+    deprecation_warning: "ClickHouse 24.3 is past its support window. Use 26.8."
+  "23.8":
+    status: "deprecated"
+    release_date: "2023-08"
+    notes: "Legacy"
+    deprecation_warning: "ClickHouse 23.8 has reached EOL. Use 26.8."
+  "23.3":
+    status: "deprecated"
+    release_date: "2023-03"
+    notes: "Legacy"
+    deprecation_warning: "ClickHouse 23.3 has reached EOL. Use 26.8."
+
+# ============================================================================
+# VENDOR CATALOG (UI + Ansible wiring)
+# version_key → *_versions section above
+# ansible_var → playbook variable name
+# repo → logical repo id (see DATABASE_REPOS_AND_VERSIONS.md)
+# ============================================================================
+
+vendors:
+  postgresql:
+    name: PostgreSQL
+    full_name: PostgreSQL
+    website: "https://www.postgresql.org"
+    ansible_var: postgresql_version
+    repo: pgdg
+    version_key: postgresql_versions
+  timescaledb:
+    name: TimeScaleDB
+    full_name: TimeScaleDB
+    website: "https://www.timescale.com"
+    ansible_var: timescaledb_version
+    repo: timescale
+    version_key: timescaledb_versions
+  mariadb:
+    name: MariaDB
+    full_name: MariaDB Server
+    website: "https://mariadb.org"
+    ansible_var: mysql_version
+    repo: mariadb_mirror
+    version_key: mariadb_versions
+  mysql:
+    name: MySQL
+    full_name: MySQL Community Edition
+    website: "https://www.mysql.com"
+    ansible_var: mysql_version
+    repo: mysql_official
+    version_key: mysql_versions
+  percona:
+    name: Percona
+    full_name: Percona Server for MySQL
+    website: "https://www.percona.com"
+    ansible_var: mysql_version
+    repo: percona
+    version_key: percona_versions
+  mongodb:
+    name: MongoDB
+    full_name: MongoDB Community Edition
+    website: "https://www.mongodb.com"
+    ansible_var: mongodb_version
+    repo: mongodb_official
+    version_key: mongodb_versions
+  percona-mongodb:
+    name: Percona MongoDB
+    full_name: Percona Server for MongoDB
+    website: "https://www.percona.com"
+    ansible_var: mongodb_version
+    repo: percona_mongodb
+    version_key: percona_mongodb_versions
+  redis:
+    name: Redis
+    full_name: Redis
+    website: "https://redis.io"
+    ansible_var: redis_version
+    repo: redis
+    version_key: redis_versions
+  valkey:
+    name: Valkey
+    full_name: Valkey
+    website: "https://valkey.io"
+    ansible_var: redis_version
+    repo: valkey
+    version_key: valkey_versions
+  clickhouse:
+    name: ClickHouse
+    full_name: ClickHouse
+    website: "https://clickhouse.com"
+    ansible_var: clickhouse_version
+    repo: clickhouse
+    version_key: clickhouse_versions
+  mssql:
+    name: SQL Server
+    full_name: Microsoft SQL Server
+    website: "https://www.microsoft.com/sql-server"
+    ansible_var: mssql_version
+    repo: microsoft_mssql
+    version_key: mssql_versions
+  elasticsearch:
+    name: Elasticsearch
+    full_name: Elasticsearch
+    website: "https://www.elastic.co/elasticsearch"
+    ansible_var: elasticsearch_version
+    repo: elastic
+    version_key: elasticsearch_versions
+
+# Technology topologies shown in Create Cluster (order = UI order)
+# version_filter: optional — limit dropdown to these majors (e.g. pgedge)
+database_types:
+  mysql-galera:
+    label: MySQL Galera Cluster
+    vendors: [mariadb, percona]
+    topology: ha
+    info:
+      year: "1995"
+      description: "Synchronous multi-master MySQL/MariaDB clustering with Galera"
+      capabilities:
+        - Synchronous multi-master replication
+        - High availability and automatic failover
+        - Real-time consistency across all nodes
+        - Active-active architecture
+      use_cases:
+        - High-traffic web applications
+        - E-commerce platforms
+        - Content management systems
+  mysql-replication:
+    label: MySQL Replication
+    vendors: [mysql, mariadb, percona]
+    topology: primary-replica
+    info:
+      year: "1995"
+      description: "Asynchronous replication for MySQL with read scaling"
+      capabilities:
+        - Primary-replica architecture
+        - Read scaling across replicas
+        - Binary log replication
+        - Automated failover support
+      use_cases:
+        - Read-heavy applications
+        - Reporting and analytics
+        - Disaster recovery
+  mysql-orchestrator-proxysql:
+    label: MySQL + Orchestrator + ProxySQL
+    vendors: [mysql, mariadb, percona]
+    topology: orchestrator-proxysql
+    info:
+      year: "2015"
+      description: "Primary-replica MySQL with Orchestrator failover and ProxySQL routing"
+      capabilities:
+        - Automated failover via Orchestrator
+        - Connection pooling and routing via ProxySQL
+        - Read/write split
+      use_cases:
+        - Production MySQL HA
+        - Connection-heavy applications
+  postgresql:
+    label: PostgreSQL HA (Patroni)
+    vendors: [postgresql]
+    topology: ha
+    info:
+      year: "1996"
+      description: "PostgreSQL with Patroni + etcd for automatic failover (HA)"
+      capabilities:
+        - Automatic failover via Patroni
+        - etcd DCS for consensus
+        - ACID compliant transactions
+        - JSON and JSONB support
+        - Advanced indexing (GIN, GiST, BRIN)
+        - Full-text search
+        - Extensible with custom functions
+      use_cases:
+        - Enterprise HA applications
+        - Geospatial systems
+        - Data warehousing
+  postgresql-standalone:
+    label: PostgreSQL Standalone
+    vendors: [postgresql]
+    topology: single
+    info:
+      year: "1996"
+      description: "Single-node PostgreSQL (systemd) without Patroni or etcd"
+      capabilities:
+        - Simple single-instance deployment
+        - No etcd / Patroni overhead
+        - ACID compliant transactions
+        - JSON and JSONB support
+        - Full-text search
+        - Ideal for lab, demo, and non-HA workloads
+      use_cases:
+        - Lab and demo environments
+        - Development single node
+        - Small apps without HA requirement
+  postgresql-master-master:
+    label: PostgreSQL Master-Master (pgedge)
+    vendors: [postgresql]
+    topology: master-master
+    version_filter: ["17", "16", "15"]
+    info:
+      year: "1996"
+      description: "PostgreSQL multi-master via pgedge (active-active)"
+      capabilities:
+        - Multi-master replication
+        - Active-active architecture
+        - Bidirectional replication
+        - Automatic conflict resolution
+      use_cases:
+        - Multi-region deployments
+        - Write scaling
+        - Geographic distribution
+  timescaledb:
+    label: TimeScaleDB
+    vendors: [timescaledb]
+    topology: ha
+    info:
+      year: "2017"
+      description: "PostgreSQL extension optimized for time-series and IoT"
+      capabilities:
+        - Automatic partitioning by time
+        - Continuous aggregates
+        - Compression for storage efficiency
+        - SQL time-series functions
+      use_cases:
+        - IoT and sensor data
+        - Monitoring and metrics
+        - Financial analytics
+  mongodb-replicaset:
+    label: MongoDB Replicaset
+    vendors: [mongodb, percona-mongodb]
+    topology: ha
+    info:
+      year: "2009"
+      description: "NoSQL document database with automatic replication and failover"
+      capabilities:
+        - Document-based storage (BSON)
+        - Automatic replica set failover
+        - Rich query language
+        - Aggregation pipelines
+      use_cases:
+        - Content management
+        - Mobile applications
+        - Product catalogs
+  mongodb-shard:
+    label: MongoDB Shard
+    vendors: [mongodb, percona-mongodb]
+    topology: ha
+    info:
+      year: "2009"
+      description: "Sharded MongoDB for horizontal scaling"
+      capabilities:
+        - Horizontal scaling across shards
+        - Automatic data distribution
+        - Config servers for metadata
+      use_cases:
+        - Large-scale applications
+        - High-volume writes
+        - Distributed storage
+  redis-cluster:
+    label: Redis Cluster
+    vendors: [redis, valkey]
+    topology: redis-cluster
+    info:
+      year: "2009"
+      description: "In-memory data store with distributed clustering"
+      capabilities:
+        - In-memory storage
+        - Automatic sharding
+        - Pub/Sub messaging
+        - Lua scripting
+      use_cases:
+        - Caching and sessions
+        - Message queues
+        - Leaderboards
+  redis-sentinel:
+    label: Redis Sentinel
+    vendors: [redis, valkey]
+    topology: redis-sentinel
+    info:
+      year: "2009"
+      description: "Redis HA with automatic failover via Sentinel"
+      capabilities:
+        - Automatic failover detection
+        - Master-replica architecture
+        - Monitoring and health checks
+      use_cases:
+        - High availability caching
+        - Session management
+  redis-replica:
+    label: Redis Replica
+    vendors: [redis, valkey]
+    topology: redis-replica
+    info:
+      year: "2009"
+      description: "Simple Redis master-replica for read scaling"
+      capabilities:
+        - Master-replica architecture
+        - Read scaling via replicas
+        - Persistence options (RDB, AOF)
+      use_cases:
+        - Read-heavy workloads
+        - Simple HA caching
+  clickhouse:
+    label: ClickHouse
+    vendors: [clickhouse]
+    topology: single
+    info:
+      year: "2016"
+      description: "Columnar OLAP database for real-time analytics"
+      capabilities:
+        - Columnar storage and compression
+        - Real-time ingestion and queries
+        - MergeTree table engines
+      use_cases:
+        - Analytics and BI
+        - Logs and time-series
+        - Real-time dashboards
+  mssql:
+    label: SQL Server
+    vendors: [mssql]
+    topology: single
+    info:
+      year: "2017"
+      description: "Microsoft SQL Server on Linux VM (standalone)"
+      capabilities:
+        - T-SQL relational engine
+        - Standalone VM provisioning
+        - Import existing MSSQL instances
+        - TCP 1433 connectivity
+      use_cases:
+        - Windows-compatible OLTP apps
+        - Lift-and-shift to Linux VMs
+        - Mixed estate with PostgreSQL/MySQL
+  elasticsearch:
+    label: Elasticsearch
+    vendors: [elasticsearch]
+    topology: single
+    info:
+      year: "2010"
+      description: "Distributed search and analytics engine"
+      capabilities:
+        - Full-text search
+        - Near real-time indexing
+        - Multi-node discovery
+      use_cases:
+        - Log analytics
+        - Site search
+        - Observability
+
+# Engine keys used by ClusterCreate / upgrade validation → vendor version list
+engine_aliases:
+  postgresql: postgresql
+  timescaledb: timescaledb
+  mysql: mysql
+  mariadb: mariadb
+  percona: percona
+  mysql-galera: mariadb
+  mysql-replication: mysql
+  mysql-orchestrator-proxysql: mysql
+  mongodb: mongodb
+  percona-mongodb: percona-mongodb
+  redis: redis
+  redis-cluster: redis
+  redis-sentinel: redis
+  valkey: valkey
+  clickhouse: clickhouse
+  mssql: mssql
+  sqlserver: mssql
+  elasticsearch: elasticsearch
+  opensearch: elasticsearch
+  mongodb-shard: mongodb
+  mongodb-replicaset: mongodb
+
+# ============================================================================
+# PYTHON VERSION COMPATIBILITY (for PEP 668)
+# ============================================================================
+
+python_compatibility:
+  # PEP 668 (externally-managed-environment) enforcement
+  pep668_min_version: "3.11"
+  
+  # Python versions per OS
+  os_python_versions:
+    ubuntu_2504: "3.13"
+    ubuntu_2404: "3.12"
+    ubuntu_2204: "3.10"
+    ubuntu_2004: "3.8"
+    debian_13: "3.12"
+    debian_12: "3.11"
+    debian_11: "3.9"
+    rhel_9: "3.9"
+    rhel_8: "3.6"
+
+# ============================================================================
+# HOW TO UPDATE THIS FILE
+# ============================================================================
+# 
+# When a NEW OS VERSION is released:
+# 1. Add entry under os_support_matrix with appropriate status
+# 2. If not supported by PGDG/MariaDB repos, add fallback_codename
+# 3. Add to codename_fallback_map if needed
+# 4. Test provisioning on the new OS
+#
+# When a NEW DATABASE VERSION is released:
+# 1. Add entry under appropriate section (postgresql_versions, mariadb_versions, etc.)
+# 2. Set status to "supported"
+# 3. Update native_package_version mappings if applicable
+# 4. Test provisioning with new version
+#
+# When an OS/DATABASE VERSION reaches EOL:
+# 1. Change status from "supported" to "deprecated"
+# 2. Add deprecation_warning message
+# 3. After grace period, change status to "unsupported"
+# 4. Eventually remove the entry entirely
+#
+# ============================================================================

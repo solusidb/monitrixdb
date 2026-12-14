@@ -1,0 +1,79 @@
+---
+# SYNC POINT 1: Verify Installation
+# Verify all nodes have installed correctly before proceeding (vendor-aware: MariaDB vs Percona)
+
+- name: "[SYNC POINT 1] Set required packages and paths by vendor"
+  set_fact:
+    sync_point1_packages: "{{ sync_point1_packages_mariadb if mysql_vendor == 'mariadb' else sync_point1_packages_percona }}"
+    sync_point1_client_cmd: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+    sync_point1_service_paths: "{{ ['/lib/systemd/system/mariadb.service', '/usr/lib/systemd/system/mariadb.service'] if mysql_vendor == 'mariadb' else ['/lib/systemd/system/mysql.service', '/usr/lib/systemd/system/mysqld.service', '/usr/lib/systemd/system/mysql.service'] }}"
+  vars:
+    sync_point1_packages_mariadb: "mariadb-server mariadb-client galera-4 rsync socat"
+    sync_point1_packages_percona: "percona-xtradb-cluster-server percona-xtradb-cluster-client rsync socat"
+
+- name: "[SYNC POINT 1] Check DB version on all nodes ({{ mysql_vendor }})"
+  become: yes
+  command: "{{ sync_point1_client_cmd }} --version"
+  register: db_version_check
+  changed_when: false
+  failed_when: false
+
+- name: "[SYNC POINT 1] Display DB version"
+  debug:
+    msg: "{{ mysql_vendor | capitalize }} version: {{ db_version_check.stdout | default('N/A') }}"
+
+- name: "[SYNC POINT 1] Verify Galera library is detected"
+  become: yes
+  shell: |
+    if [ -f /usr/lib/galera/libgalera_smm.so ]; then
+      echo "Galera library found: /usr/lib/galera/libgalera_smm.so"
+      ls -lh /usr/lib/galera/libgalera_smm.so
+    elif [ -f /usr/lib64/galera/libgalera_smm.so ]; then
+      echo "Galera library found: /usr/lib64/galera/libgalera_smm.so"
+      ls -lh /usr/lib64/galera/libgalera_smm.so
+    else
+      echo "WARNING: Galera library not found in standard locations"
+      find /usr -name "libgalera*.so" 2>/dev/null || echo "No Galera library found"
+      exit 1
+    fi
+  register: galera_lib_check
+  changed_when: false
+  failed_when: false
+
+- name: "[SYNC POINT 1] Display Galera library status"
+  debug:
+    msg: "{{ galera_lib_check.stdout_lines | default([]) }}"
+
+- name: "[SYNC POINT 1] Verify all dependencies are installed"
+  become: yes
+  shell: |
+    MISSING=""
+    for pkg in {{ sync_point1_packages.split() | join(' ') }}; do
+      if ! dpkg -l | grep -q "^ii.*$pkg\s" 2>/dev/null && ! rpm -q "$pkg" >/dev/null 2>&1; then
+        MISSING="$MISSING $pkg"
+      fi
+    done
+    if [ -n "$MISSING" ]; then
+      echo "ERROR: Missing packages:$MISSING"
+      exit 1
+    else
+      echo "All required packages are installed"
+    fi
+  register: deps_check
+  changed_when: false
+
+- name: "[SYNC POINT 1] Display dependencies check result"
+  debug:
+    msg: "{{ deps_check.stdout }}"
+
+- name: "[SYNC POINT 1] Verify DB service file exists"
+  become: yes
+  stat:
+    path: "{{ item }}"
+  loop: "{{ sync_point1_service_paths | unique | list }}"
+  register: service_file_check
+  changed_when: false
+
+- name: "[SYNC POINT 1] Display service file status"
+  debug:
+    msg: "{{ mysql_vendor | capitalize }} service file found: {{ service_file_check.results | selectattr('stat.exists') | list | length > 0 }}"

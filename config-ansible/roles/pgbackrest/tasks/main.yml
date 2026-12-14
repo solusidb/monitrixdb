@@ -1,0 +1,176 @@
+---
+- name: Install pgBackRest
+  become: yes
+  apt:
+    name: pgbackrest
+    state: present
+
+- name: Create pgBackRest directories
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0750'
+  loop:
+    - /etc/pgbackrest
+    - /etc/pgbackrest.d
+    - /var/log/pgbackrest
+    - /var/lib/pgbackrest
+
+- name: Configure pgBackRest for AWS S3
+  become: yes
+  template:
+    src: pgbackrest.conf.j2
+    dest: /etc/pgbackrest/pgbackrest.conf
+    owner: postgres
+    group: postgres
+    mode: '0640'
+  when: backup_storage_type == 's3'
+
+- name: Configure pgBackRest for GCS
+  become: yes
+  template:
+    src: pgbackrest-gcs.conf.j2
+    dest: /etc/pgbackrest/pgbackrest.conf
+    owner: postgres
+    group: postgres
+    mode: '0640'
+  when: backup_storage_type == 'gcs'
+
+- name: Configure pgBackRest for Local/MinIO
+  become: yes
+  template:
+    src: pgbackrest.conf.j2
+    dest: /etc/pgbackrest/pgbackrest.conf
+    owner: postgres
+    group: postgres
+    mode: '0640'
+  when: backup_storage_type == 'local'
+
+- name: Create backup retention policy
+  become: yes
+  template:
+    src: pgbackrest-retention.conf.j2
+    dest: /etc/pgbackrest.d/retention.conf
+    mode: '0644'
+    owner: postgres
+    group: postgres
+
+- name: Configure S3 credentials (AWS)
+  become: yes
+  template:
+    src: pgbackrest-s3.conf.j2
+    dest: /etc/pgbackrest.d/s3.conf
+    mode: '0640'
+    owner: postgres
+    group: postgres
+  when: backup_storage_type == 's3' and backup_aws_access_key is defined
+
+- name: Configure GCS credentials
+  become: yes
+  copy:
+    dest: /etc/pgbackrest.d/gcs-key.json
+    content: "{{ backup_gcs_key | to_json }}"
+    mode: '0600'
+    owner: postgres
+    group: postgres
+  when: backup_storage_type == 'gcs' and backup_gcs_key is defined
+
+# Lab containers often omit cron/crontab — never fail provision for that.
+- name: Check whether crontab binary exists
+  command: which crontab
+  register: crontab_bin
+  changed_when: false
+  failed_when: false
+
+- name: Install cron package when crontab missing (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: cron
+    state: present
+    update_cache: yes
+  when:
+    - ansible_os_family | default('') == 'Debian'
+    - (crontab_bin.rc | default(1)) != 0
+  failed_when: false
+  register: cron_pkg
+
+- name: Re-check crontab after optional install
+  command: which crontab
+  register: crontab_bin
+  changed_when: false
+  failed_when: false
+  when: cron_pkg is defined and (cron_pkg is changed or cron_pkg is succeeded)
+
+- name: Create backup cron job
+  become: yes
+  cron:
+    name: "pgBackRest incremental backup"
+    user: postgres
+    minute: "0"
+    hour: "*/6"
+    job: "pgbackrest --stanza={{ cluster_name }} --type=incr backup"
+  when: (crontab_bin.rc | default(1)) == 0
+  failed_when: false
+
+- name: Create backup full job (weekly)
+  become: yes
+  cron:
+    name: "pgBackRest full backup"
+    user: postgres
+    minute: "0"
+    hour: "2"
+    weekday: "0"
+    job: "pgbackrest --stanza={{ cluster_name }} --type=full backup"
+  when: (crontab_bin.rc | default(1)) == 0
+  failed_when: false
+
+- name: Skip pgBackRest cron when crontab missing (lab)
+  debug:
+    msg: "crontab not available — skipping scheduled pgBackRest jobs (common on lab containers)"
+  when: (crontab_bin.rc | default(1)) != 0
+
+- name: Check if pgBackRest stanza exists
+  become: yes
+  command: sudo -u postgres pgbackrest --stanza={{ cluster_name }} info
+  register: pgbackrest_stanza_info
+  failed_when: false
+  changed_when: false
+
+- name: Create pgBackRest stanza when missing
+  become: yes
+  command: sudo -u postgres pgbackrest --stanza={{ cluster_name }} --log-level-console=info stanza-create
+  when: pgbackrest_stanza_info.rc != 0
+  register: pgbackrest_stanza_create
+  # Lab/standalone may lack archive_command yet — do not fail the whole provision.
+  failed_when: false
+
+- name: Run initial backup
+  become: yes
+  command: sudo -u postgres pgbackrest --stanza={{ cluster_name }} --type=full backup
+  async: 3600
+  poll: 30
+  ignore_errors: yes
+  when:
+    - pgbackrest_stanza_create is not skipped
+    - (pgbackrest_stanza_create.rc | default(1)) == 0
+  failed_when: false
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

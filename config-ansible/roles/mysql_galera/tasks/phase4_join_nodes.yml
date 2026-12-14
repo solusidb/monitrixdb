@@ -1,0 +1,346 @@
+---
+# FASE 4: JOIN OTHER NODES (Parallel - Node 2 & 3)
+# This phase starts and joins other nodes to the cluster
+
+# ============================================
+# Step 11.4: Pre-checks before join (Percona)
+# ============================================
+- name: "[FASE 4 - Step 11.4.0] Ensure bootstrap node is in normal mode (Percona)"
+  become: yes
+  block:
+    - name: Stop mysql-galera-bootstrap service (on bootstrap node)
+      systemd:
+        name: mysql-galera-bootstrap
+        state: stopped
+      delegate_to: "{{ (mysql_galera_nodes | default([]))[0] }}"
+      run_once: true
+      failed_when: false
+
+    - name: Stop mysql@bootstrap service (on bootstrap node)
+      systemd:
+        name: mysql@bootstrap
+        state: stopped
+      delegate_to: "{{ (mysql_galera_nodes | default([]))[0] }}"
+      run_once: true
+      failed_when: false
+
+    - name: Clear _WSREP_NEW_CLUSTER and start normal MySQL (on bootstrap node)
+      shell: |
+        systemctl set-environment _WSREP_NEW_CLUSTER='' 2>/dev/null || true
+        sleep 2
+        systemctl start {{ mysql_service_name }} 2>/dev/null || true
+        sleep 8
+      delegate_to: "{{ (mysql_galera_nodes | default([]))[0] }}"
+      run_once: true
+      failed_when: false
+
+    - name: Wait for bootstrap to settle
+      pause:
+        seconds: 5
+      when: (mysql_galera_nodes | default([])) | length > 0
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - (mysql_galera_nodes | default([])) | length > 0
+    - mysql_vendor | default('') == 'percona'
+
+- name: "[FASE 4 - Step 11.4] Verify bootstrap node is NOT in bootstrap mode (Percona)"
+  become: yes
+  shell: |
+    if systemctl is-active mysql-galera-bootstrap 2>/dev/null | grep -q active; then
+      echo "WARNING: Bootstrap node still running mysql-galera-bootstrap (join may still work)"
+      exit 0
+    fi
+    if systemctl is-active mysql@bootstrap 2>/dev/null | grep -q active; then
+      echo "WARNING: Bootstrap node still running mysql@bootstrap (join may still work)"
+      exit 0
+    fi
+    echo "OK: Bootstrap node not in bootstrap mode"
+  delegate_to: "{{ (mysql_galera_nodes | default([]))[0] }}"
+  run_once: true
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - (mysql_galera_nodes | default([])) | length > 0
+    - mysql_vendor | default('') == 'percona'
+
+- name: "[FASE 4 - Step 11.4.1] Verify wsrep_cluster_address on bootstrap (socket auth for root)"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} -e "SHOW VARIABLES LIKE 'wsrep_cluster_address';"
+  delegate_to: "{{ (mysql_galera_nodes | default([]))[0] }}"
+  register: cluster_address_check
+  run_once: true
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - (mysql_galera_nodes | default([])) | length > 0
+
+- name: "[FASE 4 - Step 11.4.1] Display wsrep_cluster_address"
+  debug:
+    msg: "{{ cluster_address_check.stdout_lines | default(cluster_address_check.stderr_lines) | default(['(root may use auth_socket: could not verify)']) }}"
+  run_once: true
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - (mysql_galera_nodes | default([])) | length > 0
+    - cluster_address_check is defined
+
+- name: "[FASE 4 - Step 11.4.2] Test bootstrap node ports from join node"
+  wait_for:
+    host: "{{ (mysql_galera_nodes | default([]))[0] | default(inventory_hostname) }}"
+    port: "{{ item }}"
+    timeout: 10
+  loop:
+    - "{{ mysql_port | default(3306) }}"
+    - 4444   # SST (xtrabackup)
+    - 4567   # Galera replication
+    - 4568   # IST
+  register: bootstrap_ports_test
+  ignore_errors: true
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - (mysql_galera_nodes | default([])) | length > 0
+
+- name: "[FASE 4 - Step 11.4.2] Warn if a bootstrap port was not reachable from join node"
+  debug:
+    msg: "WARNING [{{ inventory_hostname }}]: One or more bootstrap ports (3306, 4444, 4567, 4568) not reachable from this node. Check firewall and bootstrap node. Join may still work if 3306 is open."
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - bootstrap_ports_test is defined
+    - bootstrap_ports_test.failed | default(false)
+
+# ============================================
+# Step 11.5: Wait for bootstrap node to be ready
+# ============================================
+# First: from Ansible controller (fail fast if bootstrap not up). Set galera_controller_wait_bootstrap_timeout: 0 to skip (e.g. controller cannot reach bootstrap).
+# connection: local so we run wait_for on controller without SSH to localhost (avoids "Permission denied (publickey)" when controller is Mac/CI).
+- name: "[FASE 4 - Step 11.5a] Wait for bootstrap from Ansible controller"
+  wait_for:
+    host: "{{ (mysql_galera_nodes | default([]))[0] }}"
+    port: "{{ mysql_port | default(3306) }}"
+    delay: 5
+    timeout: "{{ galera_controller_wait_bootstrap_timeout | default(90) | int }}"
+    state: started
+  register: bootstrap_ready_from_controller
+  delegate_to: localhost
+  run_once: true
+  connection: local
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - (mysql_galera_nodes | default([])) | length > 0
+    - (galera_controller_wait_bootstrap_timeout | default(90) | int) > 0
+
+- name: "[FASE 4 - Step 11.5a] Fail if bootstrap not reachable from controller"
+  fail:
+    msg: |
+      Bootstrap {{ (mysql_galera_nodes | default([]))[0] }}:3306 not reachable from Ansible controller (timeout {{ galera_controller_wait_bootstrap_timeout | default(90) }}s).
+      Ensure Phase 3 completed on bootstrap and MySQL is listening on 0.0.0.0. If controller cannot reach bootstrap (e.g. different network), set galera_controller_wait_bootstrap_timeout: 0 to skip this check.
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - (mysql_galera_nodes | default([])) | length > 0
+    - (galera_controller_wait_bootstrap_timeout | default(90) | int) > 0
+    - bootstrap_ready_from_controller is defined
+    - bootstrap_ready_from_controller.failed | default(false)
+
+# Second: from each join node (must succeed for SST; if this fails, firewall is the usual cause)
+- name: "[FASE 4 - Step 11.5b] Wait for bootstrap from this join node"
+  wait_for:
+    host: "{{ (mysql_galera_nodes | default([]))[0] | default(inventory_hostname) }}"
+    port: "{{ mysql_port | default(3306) }}"
+    delay: 5
+    timeout: "{{ galera_join_wait_timeout | default(300) }}"
+    state: started
+  register: bootstrap_ready_wait
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - (mysql_galera_nodes | default([])) | length > 0
+
+- name: "[FASE 4 - Step 11.5b] Fail if join node cannot reach bootstrap (firewall)"
+  fail:
+    msg: |
+      Join node {{ inventory_hostname }} cannot reach bootstrap {{ (mysql_galera_nodes | default([]))[0] }}:{{ mysql_port | default(3306) }} (timeout {{ galera_join_wait_timeout | default(300) }}s).
+      Bootstrap is up (controller could reach it). Open firewall ON BOOTSTRAP to allow join nodes.
+      On bootstrap ({{ (mysql_galera_nodes | default([]))[0] }}) run:
+        ufw allow from {{ (ansible_facts.get('default_ipv4') or {}).get('address', inventory_hostname) }} to any port 3306,4444,4567,4568
+        ufw reload
+      Or allow from all join node IPs, then re-run this play.
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - bootstrap_ready_wait.failed | default(false)
+
+# ============================================
+# Step 11.6: Prepare join nodes - Remove old state
+# ============================================
+- name: "[FASE 4 - Step 11.6] Stop MySQL if running (Join Nodes)"
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: stopped
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+- name: "[FASE 4 - Step 11.6] Remove Galera state files to force fresh SST (Join Nodes)"
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/lib/mysql/grastate.dat
+    - /var/lib/mysql/galera.cache
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+- name: "[FASE 4 - Step 11.6] Verify galera.cnf has full cluster address (Join Nodes)"
+  become: yes
+  lineinfile:
+    path: "{{ galera_config_file }}"
+    regexp: '^wsrep_cluster_address='
+    line: 'wsrep_cluster_address="{{ wsrep_cluster_address }}"'
+    state: present
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+# ============================================
+# Step 12: Start Join Nodes
+# ============================================
+- name: "[FASE 4 - Step 12] Start MySQL service (Join Nodes)"
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: join_node_start
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+- name: "[FASE 4 - Step 12] Wait for MySQL port to be ready (Join Nodes)"
+  wait_for:
+    host: "{{ (ansible_facts.get('default_ipv4') or {}).get('address') | default(ansible_host) | default(inventory_hostname) }}"
+    port: "{{ mysql_port | default(3306) }}"
+    delay: 5
+    timeout: 60
+    state: started
+  register: join_node_port_wait
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+- name: "[FASE 4 - Step 12] Warn if MySQL port not ready"
+  debug:
+    msg: "WARNING: MySQL port {{ mysql_port | default(3306) }} not ready on {{ inventory_hostname }}. Check logs: journalctl -xeu {{ mysql_service_name }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - join_node_port_wait.failed | default(false)
+
+# ============================================
+# Step 13: Wait for SST and Cluster Sync
+# ============================================
+- name: "[FASE 4 - Step 13] Wait for node to sync with cluster"
+  become: yes
+  shell: |
+    MAX_WAIT={{ galera_join_wait_timeout | default(300) }}
+    ELAPSED=0
+    INTERVAL=5
+    
+    echo "=== Waiting for node to sync with cluster (max ${MAX_WAIT}s) ==="
+    
+    while [ $ELAPSED -lt $MAX_WAIT ]; do
+      # Check if MySQL is running
+      if ! pgrep -f "mysqld" > /dev/null; then
+        echo "ERROR: MySQL process not running"
+        exit 1
+      fi
+      
+      # Check wsrep status (default to empty so numeric test is safe)
+      CLUSTER_SIZE=$({{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep_cluster_size';" 2>/dev/null | grep wsrep_cluster_size | awk '{print $2}' || true)
+      STATE_COMMENT=$({{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep_local_state_comment';" 2>/dev/null | grep wsrep_local_state_comment | awk '{print $2}' || true)
+      WSREP_READY=$({{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep_ready';" 2>/dev/null | grep wsrep_ready | awk '{print $2}' || true)
+      
+      # Ensure numeric default for CLUSTER_SIZE to avoid "Illegal number" in [ ]
+      CLUSTER_SIZE=${CLUSTER_SIZE:-0}
+      
+      # Success criteria: cluster_size >= 2, state = Synced, ready = ON
+      if [ "${CLUSTER_SIZE}" -ge 2 ] && [ "${STATE_COMMENT}" = "Synced" ] && [ "${WSREP_READY}" = "ON" ]; then
+        echo "=== SUCCESS: Node synchronized with cluster (${ELAPSED}s) ==="
+        echo "  Cluster size: $CLUSTER_SIZE"
+        echo "  State: $STATE_COMMENT"
+        echo "  Ready: $WSREP_READY"
+        exit 0
+      fi
+      
+      echo "Progress: ${ELAPSED}/${MAX_WAIT}s - cluster_size=${CLUSTER_SIZE} state=${STATE_COMMENT:-?} ready=${WSREP_READY:-?}"
+      sleep $INTERVAL
+      ELAPSED=$((ELAPSED + INTERVAL))
+    done
+    
+    echo "ERROR: Timeout waiting for cluster sync after ${MAX_WAIT}s"
+    echo "Final status:"
+    {{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep%';" 2>/dev/null | grep -E 'cluster_size|state_comment|ready|incoming' || true
+    exit 1
+  register: sst_wait
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+- name: "[FASE 4 - Step 13] Display SST/sync result"
+  debug:
+    msg: "{{ sst_wait.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - sst_wait is defined
+
+- name: "[FASE 4 - Step 13] Warn when cluster sync timed out (play continues)"
+  debug:
+    msg: "WARNING [{{ inventory_hostname }}]: Wait for cluster sync timed out. Node may not be Synced yet. Check MySQL/Galera on this node and bootstrap; run manually if needed."
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - sst_wait is defined
+    - sst_wait.rc | default(0) != 0
+
+# ============================================
+# Step 14: Verify Final Cluster Status
+# ============================================
+- name: "[FASE 4 - Step 14] Verify final cluster status (Join Nodes)"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep%';" | grep -E 'wsrep_cluster_size|wsrep_incoming_addresses|wsrep_cluster_status|wsrep_local_state_comment'
+  register: join_final_status
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+
+- name: "[FASE 4 - Step 14] Display final cluster status"
+  debug:
+    msg: "{{ join_final_status.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - join_final_status is defined
+
+- name: "[FASE 4 - Complete] Join nodes successfully added to cluster"
+  debug:
+    msg: "Node {{ inventory_hostname }} successfully joined the Galera cluster"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - not (is_galera_bootstrap_node | default(false) | bool)
+    - sst_wait.rc == 0

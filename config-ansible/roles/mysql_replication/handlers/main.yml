@@ -1,0 +1,29 @@
+---
+# MySQL Replication Handlers
+
+- name: Restart MySQL
+  become: yes
+  systemd:
+    name: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+    state: restarted
+    enabled: yes
+    daemon_reload: yes
+
+- name: Reload MySQL
+  become: yes
+  systemd:
+    name: "{{ 'mariadb' if mysql_vendor == 'mariadb' else 'mysql' }}"
+    state: reloaded
+  ignore_errors: yes
+
+- name: Reload systemd
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Restart mysqld_exporter
+  become: yes
+  systemd:
+    name: mysqld_exporter
+    state: restarted
+

@@ -1,0 +1,350 @@
+<p align="center">
+  <img src="frontend/public/logo.png" alt="MonitrixDB" width="420" />
+</p>
+
+# MonitrixDB
+
+**MonitrixDB** is a source-available, self-hosted DBaaS/MSP control plane for provisioning and operating multi-engine database fleets with Ansible.  
+It is a **SolusiDB** project: free to use and modify for non-commercial purposes, with attribution required (see [License](#license)).
+
+It manages database fleets on your own VMs (on‑prem or cloud) through a web UI, REST API, Celery workers, and Ansible automation.
+
+| Component | Role |
+|-----------|------|
+| **MonitrixDB UI** | Operator console — clusters, monitoring, day‑2 operations |
+| **Control-plane API** | FastAPI — auth, jobs, provisioning, health |
+| **Celery workers** | Async provision / backup / repair / node actions |
+| **Ansible roles** | Engine install, HA, exporters, cleanup |
+
+---
+
+## Table of contents
+
+1. [Quick start (Docker)](#quick-start-docker)
+2. [Supported engines](#supported-engines)
+3. [Architecture](#architecture)
+4. [Technology stack](#technology-stack)
+5. [Repository layout](#repository-layout)
+6. [Installation — Docker (full)](#installation--docker-full)
+7. [Installation — local development](#installation--local-development)
+8. [First login & provisioning](#first-login--provisioning)
+9. [Configuration reference](#configuration-reference)
+10. [Day‑2 operations](#day-2-operations)
+11. [Troubleshooting](#troubleshooting)
+12. [Security notes](#security-notes)
+
+---
+
+## Quick start (Docker)
+
+Run the control plane on your laptop or a VM in about five minutes.
+
+**Requirements:** Docker Engine + Compose plugin (Docker Desktop is fine).
+
+```bash
+git clone https://github.com/solusidb/monitrixdb.git
+cd monitrixdb
+
+cp .env.docker.example .env.docker
+# Edit .env.docker — at minimum replace every changeme / change-me-* value
+# Keep FRONTEND_PUBLIC_URL=http://localhost:3000 for a local demo
+
+docker compose --env-file .env.docker up -d --build
+```
+
+Wait until containers are healthy, then open the UI:
+
+```bash
+docker compose --env-file .env.docker ps
+curl -s http://127.0.0.1:8000/health   # → {"status":"ok"}
+```
+
+| What | URL / value |
+|------|-------------|
+| UI | http://localhost:3000 |
+| API health | http://localhost:8000/health |
+| Login | `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` from `.env.docker` (default example: `admin` / `ChangeMe-MonitrixDB-Now!`) |
+
+SSH keys are **not** required just to open the UI. Add a key under `docker/ssh/` before you provision remote database hosts (see [First login & provisioning](#first-login--provisioning)).
+
+Stop / wipe local demo data:
+
+```bash
+docker compose --env-file .env.docker down        # keep volumes
+docker compose --env-file .env.docker down -v     # also delete DB volumes
+```
+
+---
+
+## Supported engines
+
+| Family | Topologies |
+|--------|------------|
+| **PostgreSQL** | Standalone, HA (Patroni + etcd), master‑master (pgedge), TimescaleDB |
+| **MySQL / MariaDB / Percona** | Galera, primary‑replica, Orchestrator + ProxySQL |
+| **MongoDB** | Replica set, sharded cluster (CSRS + shard RS + mongos) |
+| **Redis / Valkey** | Cluster, Sentinel, replica |
+| **ClickHouse** | Standalone / multi‑node |
+| **Microsoft SQL Server** | Linux standalone |
+| **Elasticsearch** | Single or multi‑node |
+
+Cloud-managed import (RDS / Aurora / Cloud SQL style endpoints) is supported for monitoring-oriented workflows where applicable.
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="assets/architecture.png" alt="MonitrixDB architecture" width="900" />
+</p>
+
+**Provision flow**
+
+1. UI/API creates a cluster + job (`provision_*`)
+2. Celery resolves SSH and Ansible variables
+3. Ansible installs/configures the engine and exporters
+4. Endpoints are stored; Prometheus service discovery is refreshed
+5. Cluster status becomes `ready` (or `failed` with job error)
+
+---
+
+## Technology stack
+
+| Layer | Technologies |
+|-------|----------------|
+| UI | Next.js, React, TanStack Query, Tailwind |
+| API | FastAPI (Python 3.12), SQLAlchemy, Alembic |
+| Jobs | Celery + Redis |
+| Metadata DB | PostgreSQL |
+| Automation | Ansible |
+| Secrets | HashiCorp Vault |
+| Identity | JWT (+ optional Google SSO / Keycloak) |
+| Metrics | Prometheus, Grafana, Alertmanager |
+| Edge | Caddy (TLS reverse proxy) |
+| Packaging | Docker Compose |
+
+---
+
+## Repository layout
+
+```
+├── control-plane/          # FastAPI + Celery + Alembic
+├── frontend/               # Operator UI (Next.js)
+├── config-ansible/         # Ansible roles (engines, exporters, cleanup)
+├── monitoring/             # Prometheus rules + Grafana dashboards
+├── docker/                 # Dockerfiles, Caddy, Postgres init
+├── security/               # Vault policies, Keycloak samples
+├── scripts/                # Deploy / install / setup helpers
+├── docker-compose.yml      # All-in-one platform stack
+└── .env.docker.example     # Env template (copy → .env.docker)
+```
+
+Included under `scripts/`:
+
+- `deploy-docker-rsync.sh` — sync + deploy Compose stack to a VM
+- `install-requirements.sh` / `install-requirements-server.sh`
+- `setup-database-server.sh` — Alembic migrations
+- `vault_bootstrap.sh` / `install_prometheus_vault.sh`
+
+---
+
+## Installation — Docker (full)
+
+Use this when deploying to a VM with DNS/TLS, or when you need provisioning over SSH.
+
+### Prerequisites
+
+- Linux VM or Docker Desktop
+- Docker Engine + Compose plugin
+- Optional: DNS A/AAAA record for TLS via Caddy
+- Optional: SMTP for login notifications
+- SSH private key Celery will use to reach DB hosts (only when provisioning)
+
+### Steps
+
+1. Clone and create env:
+
+```bash
+git clone https://github.com/solusidb/monitrixdb.git
+cd monitrixdb
+cp .env.docker.example .env.docker
+```
+
+2. Edit `.env.docker`:
+
+- Replace every `changeme` / `change-me-*` secret
+- Change `DEFAULT_PASSWORD`
+- For a public host: set `FRONTEND_PUBLIC_URL` / `BACKEND_PUBLIC_URL` to `https://your.domain`
+- Set `BACKEND_SERVER_IP` to the IP that managed DB hosts should call back to
+- Align `docker/caddy/Caddyfile` hostnames with your domain if you use Caddy TLS
+
+3. (Optional) Mount an SSH key for provisioning:
+
+```bash
+mkdir -p docker/ssh
+cp ~/.ssh/id_ed25519 docker/ssh/id_ed25519
+chmod 600 docker/ssh/id_ed25519
+```
+
+4. Start the stack:
+
+```bash
+docker compose --env-file .env.docker up -d --build
+docker compose --env-file .env.docker ps
+curl -s http://127.0.0.1:8000/health
+```
+
+5. Open the UI at http://localhost:3000 (or your public URL) and sign in.
+
+### Services
+
+| Service | Host port (default) | Purpose |
+|---------|---------------------|---------|
+| `frontend` | 3000 | MonitrixDB UI |
+| `api` | 8000 | Control-plane API |
+| `celery-worker` / `celery-beat` | — | Background jobs |
+| `postgres` | 127.0.0.1:5432 | Metadata database |
+| `redis` | 127.0.0.1:6379 | Celery broker |
+| `prometheus` | 127.0.0.1:9090 | Metrics |
+| `vault` | 127.0.0.1:8200 | Secrets (dev mode in Compose) |
+| `caddy` | 80 / 443 | TLS reverse proxy (needs real DNS + Caddyfile host) |
+
+Port conflicts? Override with `FRONTEND_HOST_PORT`, `API_HOST_PORT`, `POSTGRES_HOST_PORT`, etc. in `.env.docker`.
+
+### Update
+
+```bash
+git pull
+docker compose --env-file .env.docker up -d --build
+```
+
+Or from a laptop: `VM_HOST=… VM_USER=… ./scripts/deploy-docker-rsync.sh`
+
+---
+
+## Installation — local development
+
+### Prerequisites
+
+- Python 3.12+, Node.js 20+, Redis, PostgreSQL 14+
+- Optional: Vault, Prometheus
+
+### Control plane
+
+```bash
+cd control-plane
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+cp .env.example .env   # set DATABASE_URL, Redis, JWT_SECRET, …
+
+createdb dbone         # or match your DATABASE_URL
+alembic upgrade head
+
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+# other terminal:
+celery -A app.celery_app.celery_app worker -l info
+```
+
+### Frontend
+
+```bash
+cd frontend
+npm ci
+# .env.local → BACKEND_URL=http://127.0.0.1:8000
+npm run dev            # http://127.0.0.1:3000
+```
+
+---
+
+## First login & provisioning
+
+1. Open http://localhost:3000 (or your public URL).
+2. Sign in with `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` from `.env.docker`.
+3. Explore the UI — no SSH key needed for this step.
+4. Before provisioning remote DBs: place an SSH private key in `docker/ssh/` and restart `api` / `celery-worker`.
+5. Use **Create Cluster**: technology → version → SSH → nodes → review.
+6. Watch the job; on success open the cluster for monitoring and day‑2 actions.
+
+| Topology | Typical nodes |
+|----------|----------------|
+| PostgreSQL standalone | 1 |
+| PostgreSQL Patroni HA | 2+ (+ etcd) |
+| MySQL Galera | 3+ |
+| MongoDB shard | 3+ |
+| Elasticsearch HA | 2+ |
+
+---
+
+## Configuration reference
+
+| Variable | Purpose |
+|----------|---------|
+| `DATABASE_URL` | Metadata Postgres URL |
+| `CELERY_BROKER_URL` | Redis for Celery |
+| `JWT_SECRET` / `SECRET_KEY` | Auth / sessions |
+| `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` | Bootstrap operator login |
+| `VAULT_ADDR` / `VAULT_*` | Secrets backend |
+| `BACKEND_SERVER_IP` | IP DB hosts use for grants / callbacks |
+| `FRONTEND_PUBLIC_URL` | Public UI URL (SSO, emails) |
+| `SMTP_*` | Login notification email |
+
+Copy `.env.docker.example` → `.env.docker` (or `control-plane/.env.example` → `.env`).  
+Never commit real env files or SSH private keys.
+
+---
+
+## Day‑2 operations
+
+Engine-dependent actions from the cluster UI:
+
+- Start / stop / restart nodes
+- Add replica or Galera node
+- Backup & restore
+- Repair (re-apply Ansible)
+- Query / SQL / Mongo / Elasticsearch health panels
+- Alerts, SSL, users, tuning
+
+```bash
+docker compose --env-file .env.docker logs -f api celery-worker
+docker compose --env-file .env.docker restart api
+```
+
+---
+
+## Troubleshooting
+
+| Symptom | What to try |
+|---------|-------------|
+| `bind: address already in use` on 5432/6379/3000/8000 | Change `*_HOST_PORT` in `.env.docker`, or stop the conflicting local service |
+| API never becomes ready / password auth failed | Wipe volumes once after changing `DB_PASSWORD`: `docker compose --env-file .env.docker down -v` then `up -d --build` |
+| UI loads but login fails | Confirm you edited `.env.docker` and rebuilt/restarted; check `docker compose logs api` |
+| `/health` not ok | `docker compose --env-file .env.docker logs -f api postgres redis` |
+| Provision jobs fail on SSH | Ensure `docker/ssh/id_*` exists, mode `600`, and the public key is on the target hosts |
+| Want a clean reinstall | `docker compose --env-file .env.docker down -v && docker compose --env-file .env.docker up -d --build` |
+
+---
+
+## Security notes
+
+- Replace every `changeme` / `change-me-*` placeholder before sharing a deployment.
+- Prefer Vault for database passwords in production (`ALLOW_LABEL_DB_PASSWORDS` stays off).
+- Give Celery SSH keys least privilege; keep them under `docker/ssh` (gitignored).
+- Compose Vault runs in **dev mode** and must not be used as-is in production.
+- Postgres, Redis, Vault, and Prometheus publish on **127.0.0.1** by default — only Caddy/UI/API need public exposure.
+- Do not commit real `.env` / `.env.docker` files or private keys.
+- See [`SECURITY.md`](SECURITY.md) for how to report vulnerabilities.
+
+---
+
+## License
+
+MonitrixDB is released under the **SolusiDB Non-Commercial License** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+
+| Allowed | Not allowed |
+|---------|-------------|
+| Learn, evaluate, modify, and share for non-commercial use | Sell MonitrixDB or offer it as a paid/hosted commercial service |
+| Fork and improve the code | Remove SolusiDB attribution / branding |
+| Credit must remain: **“MonitrixDB — a SolusiDB project”** | Production use for paying customers without a commercial agreement |
+
+For **commercial** licensing, contact SolusiDB via the repository maintainer.

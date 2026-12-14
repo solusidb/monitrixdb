@@ -1,0 +1,10 @@
+---
+wait_for_postgres_timeout: 300
+pg_isready_retries: 10
+pg_isready_delay: 5
+restart_exporters: true
+restart_node_exporter: false
+max_replication_lag: 60
+
+
+

@@ -1,0 +1,17 @@
+- name: Ensure ClickHouse config.d exists
+  become: yes
+  file:
+    path: /etc/clickhouse-server/config.d
+    state: directory
+    mode: '0755'
+
+- name: Register ClickHouse replicas in this cluster
+  become: yes
+  template:
+    src: remote_servers.xml.j2
+    dest: /etc/clickhouse-server/config.d/remote_servers.xml
+    owner: root
+    group: root
+    mode: '0644'
+  when: clickhouse_cluster_nodes | default([]) | length > 0
+  notify: Restart ClickHouse

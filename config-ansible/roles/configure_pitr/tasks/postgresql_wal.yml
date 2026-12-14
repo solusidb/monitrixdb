@@ -1,0 +1,172 @@
+---
+# Configure PostgreSQL WAL archiving for Point-in-Time Recovery
+# Path-aware: Patroni OR systemd postgresql@VER-main (standalone), never assume generic postgresql.service alone.
+
+- name: Display PITR configuration
+  debug:
+    msg: |
+      Configuring PITR:
+        Archive mode: {{ archive_mode | default('on') }}
+        Archive timeout: {{ archive_timeout | default(60) }}
+        WAL keep size: {{ wal_keep_size | default('1GB') }}
+        Storage type: {{ storage_type | default('local') }}
+        Storage path: {{ storage_path | default('/var/lib/postgresql/wal_archive') }}
+        Hint version: {{ postgresql_version | default('(auto)') }}
+        Hint data dir: {{ data_directory | default('(auto)') }}
+
+- name: Create WAL archive directory
+  become: yes
+  file:
+    path: "{{ storage_path | default('/var/lib/postgresql/wal_archive') }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+  when: storage_type | default('local') == 'local'
+
+- name: Check if Patroni is managing PostgreSQL
+  become: yes
+  stat:
+    path: /etc/patroni/patroni.yml
+  register: patroni_config
+
+- name: Resolve PostgreSQL major version and data directory
+  become: yes
+  shell: |
+    set -e
+    HINT_VER="{{ postgresql_version | default('') }}"
+    HINT_DIR="{{ data_directory | default('') }}"
+    VER=""
+    DATADIR=""
+
+    # Prefer live SHOW when postgres is reachable
+    if command -v sudo >/dev/null 2>&1; then
+      DATADIR=$(sudo -u postgres psql -tAc "SHOW data_directory" 2>/dev/null | tr -d '[:space:]' || true)
+    fi
+    if [ -z "$DATADIR" ] && [ -n "$HINT_DIR" ] && [ -d "$HINT_DIR" ]; then
+      DATADIR="$HINT_DIR"
+    fi
+    if [ -z "$DATADIR" ]; then
+      DATADIR=$(ls -d /var/lib/postgresql/*/main 2>/dev/null | head -1 || true)
+    fi
+    if [ -z "$DATADIR" ] && [ -n "$HINT_VER" ]; then
+      DATADIR="/var/lib/postgresql/${HINT_VER}/main"
+    fi
+    if [ -z "$DATADIR" ]; then
+      DATADIR="/var/lib/postgresql/16/main"
+    fi
+
+    if [ -n "$HINT_VER" ]; then
+      VER=$(echo "$HINT_VER" | sed 's/\..*//')
+    fi
+    if [ -z "$VER" ] && echo "$DATADIR" | grep -qE '/[0-9]+/'; then
+      VER=$(echo "$DATADIR" | sed -n 's|.*/\([0-9][0-9]*\)/.*|\1|p')
+    fi
+    if [ -z "$VER" ]; then
+      VER=$(ls /usr/lib/postgresql 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+    fi
+    if [ -z "$VER" ]; then
+      VER="16"
+    fi
+
+    UNIT=""
+    if [ -f /etc/patroni/patroni.yml ]; then
+      UNIT="patroni"
+    elif systemctl list-unit-files "postgresql@${VER}-main.service" 2>/dev/null | grep -q postgresql@; then
+      UNIT="postgresql@${VER}-main"
+    elif systemctl cat "postgresql@${VER}-main" >/dev/null 2>&1; then
+      UNIT="postgresql@${VER}-main"
+    elif systemctl list-units --type=service --all 'postgresql@*' 2>/dev/null | grep -qE "postgresql@[0-9]+-main"; then
+      UNIT=$(systemctl list-units --type=service --all --no-legend 'postgresql@*' 2>/dev/null | awk '{print $1}' | grep -E 'postgresql@[0-9]+-main' | head -1 | sed 's/\.service$//')
+    else
+      UNIT="postgresql"
+    fi
+
+    printf '%s\n%s\n%s\n' "$VER" "$DATADIR" "$UNIT"
+  args:
+    executable: /bin/bash
+  register: pg_pitr_resolve
+  changed_when: false
+
+- name: Set PostgreSQL PITR path facts
+  set_fact:
+    pitr_pg_version: "{{ pg_pitr_resolve.stdout_lines[0] | trim }}"
+    pitr_data_directory: "{{ pg_pitr_resolve.stdout_lines[1] | trim }}"
+    pitr_pg_unit: "{{ pg_pitr_resolve.stdout_lines[2] | trim }}"
+
+- name: Display resolved PostgreSQL paths
+  debug:
+    msg: "PITR will use unit={{ pitr_pg_unit }} data_directory={{ pitr_data_directory }} version={{ pitr_pg_version }}"
+
+- name: Configure PostgreSQL WAL archiving parameters
+  become: yes
+  shell: |
+    set -e
+    run_psql() {
+      if command -v sudo >/dev/null 2>&1; then
+        sudo -u postgres psql -v ON_ERROR_STOP=1 -c "$1"
+      else
+        su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"$1\""
+      fi
+    }
+    run_psql "ALTER SYSTEM SET archive_mode = '{{ archive_mode | default('on') }}';"
+    run_psql "ALTER SYSTEM SET archive_command = '{{ archive_command }}';"
+    run_psql "ALTER SYSTEM SET archive_timeout = '{{ archive_timeout | default(60) }}';"
+    run_psql "ALTER SYSTEM SET wal_level = 'replica';"
+    run_psql "ALTER SYSTEM SET wal_keep_size = '{{ wal_keep_size | default('1GB') }}';"
+    run_psql "ALTER SYSTEM SET max_wal_senders = '{{ max_wal_senders | default(10) }}';"
+  args:
+    executable: /bin/bash
+  register: configure_result
+  changed_when: true
+
+- name: Display configuration result
+  debug:
+    var: configure_result.stdout_lines
+  when: configure_result is defined
+
+- name: Restart PostgreSQL service for archive_mode (path-aware unit)
+  become: yes
+  systemd:
+    name: "{{ pitr_pg_unit }}"
+    state: restarted
+    daemon_reload: yes
+  when: pitr_pg_unit is defined and pitr_pg_unit | length > 0
+
+- name: Wait for PostgreSQL to be ready
+  become: yes
+  shell: |
+    for i in $(seq 1 30); do
+      if sudo -u postgres pg_isready -q 2>/dev/null || pg_isready -q 2>/dev/null; then
+        echo "PostgreSQL is ready"
+        exit 0
+      fi
+      sleep 2
+    done
+    echo "PostgreSQL did not become ready"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: pg_ready
+  changed_when: false
+
+- name: Verify WAL archiving is enabled
+  become: yes
+  shell: |
+    if command -v sudo >/dev/null 2>&1; then
+      sudo -u postgres psql -tAc "SHOW archive_mode;"
+    else
+      su - postgres -c "psql -tAc 'SHOW archive_mode;'"
+    fi
+  args:
+    executable: /bin/bash
+  register: archive_mode_check
+  changed_when: false
+
+- name: Display archive mode status
+  debug:
+    msg: "Archive mode is: {{ archive_mode_check.stdout | trim }} (unit={{ pitr_pg_unit }}, datadir={{ pitr_data_directory }})"
+
+- name: PITR configuration completed
+  debug:
+    msg: "PITR/WAL archiving configuration has been applied successfully"

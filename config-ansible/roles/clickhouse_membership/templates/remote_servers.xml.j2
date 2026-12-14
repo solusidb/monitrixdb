@@ -1,0 +1,20 @@
+<clickhouse>
+    <remote_servers>
+        <dbone>
+            <shard>
+                <internal_replication>true</internal_replication>
+{% for host in clickhouse_cluster_nodes %}
+                <replica>
+                    <host>{{ host }}</host>
+                    <port>{{ clickhouse_tcp_port | default(9000) }}</port>
+                </replica>
+{% endfor %}
+            </shard>
+        </dbone>
+    </remote_servers>
+    <macros>
+        <cluster>dbone</cluster>
+        <shard>01</shard>
+        <replica>{{ inventory_hostname }}</replica>
+    </macros>
+</clickhouse>

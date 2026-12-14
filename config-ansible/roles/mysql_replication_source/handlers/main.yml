@@ -1,0 +1,6 @@
+---
+- name: Restart MySQL for replication
+  become: yes
+  shell: |
+    systemctl restart mysql || systemctl restart mariadb || systemctl restart mysqld
+  changed_when: true

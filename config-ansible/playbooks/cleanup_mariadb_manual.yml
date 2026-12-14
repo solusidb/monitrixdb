@@ -1,0 +1,168 @@
+---
+# Playbook untuk cleanup manual MariaDB di server node
+# Digunakan untuk menghapus sisa MariaDB yang tidak terhapus saat delete cluster
+#
+# Usage:
+#   ansible-playbook -i inventory.yml cleanup_mariadb_manual.yml --limit node1,node2,node3
+
+- name: Cleanup MariaDB manually on server nodes
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Display cleanup information
+      debug:
+        msg:
+          - "Starting MariaDB cleanup on {{ inventory_hostname }}"
+          - "This will remove all MariaDB packages, data, config, and services"
+
+    - name: Stop MariaDB services
+      systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: no
+      loop:
+        - mariadb
+        - mysql
+        - mysqld
+        - mysqld_exporter
+      ignore_errors: yes
+
+    - name: Kill remaining MySQL/MariaDB processes
+      shell: |
+        pkill -9 mysqld || true
+        pkill -9 mysql || true
+        sleep 2
+      ignore_errors: yes
+
+    - name: Remove MariaDB packages (APT)
+      apt:
+        name:
+          - mariadb-server
+          - mariadb-client
+          - mariadb-common
+          - galera-4
+          - galera-arbitrator-4
+          - galera
+          - mysql-server
+          - mysql-client
+          - mysql-common
+        state: absent
+        purge: yes
+        autoremove: yes
+      when: ansible_os_family | lower == 'debian'
+      ignore_errors: yes
+
+    - name: Remove MariaDB packages (YUM/DNF)
+      yum:
+        name:
+          - mariadb-server
+          - mariadb
+          - galera
+          - galera-4
+          - mysql-server
+          - mysql
+        state: absent
+      when: ansible_os_family | lower == 'redhat'
+      ignore_errors: yes
+
+    - name: Remove MariaDB data directories
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/mysql
+        - /var/lib/mysql-files
+        - /var/lib/mysql-keyring
+      ignore_errors: yes
+
+    - name: Remove MariaDB log directories
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/log/mysql
+        - /var/log/mariadb
+      ignore_errors: yes
+
+    - name: Remove MariaDB config directories
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/mysql
+        - /etc/my.cnf.d
+        - /etc/my.cnf
+      ignore_errors: yes
+
+    - name: Remove MariaDB runtime directories
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/run/mysqld
+        - /var/run/mariadb
+      ignore_errors: yes
+
+    - name: Remove MariaDB systemd service files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/mysql.service
+        - /etc/systemd/system/mariadb.service
+        - /etc/systemd/system/mysqld.service
+        - /lib/systemd/system/mysql.service
+        - /lib/systemd/system/mariadb.service
+        - /lib/systemd/system/mysqld.service
+        - /usr/lib/systemd/system/mysql.service
+        - /usr/lib/systemd/system/mariadb.service
+        - /usr/lib/systemd/system/mysqld.service
+      ignore_errors: yes
+
+    - name: Remove MySQL exporter
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/mysqld_exporter.service
+        - /usr/local/bin/mysqld_exporter
+        - /var/lib/prometheus/.my.cnf
+      ignore_errors: yes
+
+    - name: Cleanup MySQL exporter archives
+      shell: |
+        rm -rf /tmp/mysqld_exporter-* || true
+      ignore_errors: yes
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Verify MariaDB cleanup
+      shell: |
+        if command -v mysql &> /dev/null || command -v mariadb &> /dev/null; then
+          echo "WARNING: Some MySQL/MariaDB binaries still exist"
+          which mysql 2>/dev/null || true
+          which mariadb 2>/dev/null || true
+        else
+          echo "OK: All MySQL/MariaDB binaries removed"
+        fi
+      register: verify_cleanup
+      changed_when: false
+
+    - name: Display cleanup verification
+      debug:
+        msg: "{{ verify_cleanup.stdout_lines }}"
+
+    - name: Display cleanup summary
+      debug:
+        msg:
+          - "✅ MariaDB cleanup completed on {{ inventory_hostname }}"
+          - "   - Services stopped and disabled"
+          - "   - Packages removed"
+          - "   - Data directories removed"
+          - "   - Config directories removed"
+          - "   - Systemd service files removed"
+          - "   You can now provision a fresh Galera cluster"

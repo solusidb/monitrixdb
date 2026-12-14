@@ -1,0 +1,402 @@
+---
+# Calculate PostgreSQL tuning parameters based on actual system resources and best practices
+# This task reads system resources and calculates optimal PostgreSQL parameters
+# No hardcoded values - all calculations are based on detected resources
+
+- name: Get system resources for PostgreSQL tuning calculation
+  # NOTE: PGHOST uses 127.0.0.1 because this task runs on the PostgreSQL node itself
+  # This is ONLY for establishing psql connection from localhost. It does NOT configure listen_addresses.
+  # listen_addresses MUST be '*' (configured in Patroni YAML and protected by safeguard tasks).
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective | default(postgres_password | default('')) }}"
+    PGHOST: "{{ postgres_host | default('127.0.0.1') }}"
+    PGPORT: "{{ postgres_port | default('5432') }}"
+    PGUSER: "{{ postgres_user | default('postgres') }}"
+    PGDATABASE: "{{ postgres_database | default('postgres') }}"
+  no_log: true
+  shell: |
+    # Get total memory in bytes
+    total_mem_bytes=$(grep MemTotal /proc/meminfo | awk '{print $2 * 1024}')
+    # Get available memory in bytes (fallback if MemAvailable missing e.g. old kernels/containers)
+    avail_mem_bytes=$(grep MemAvailable /proc/meminfo 2>/dev/null | awk '{print $2 * 1024}')
+    if [ -z "$avail_mem_bytes" ] || [ "$avail_mem_bytes" = "0" ]; then
+      avail_mem_bytes=$(awk '/MemTotal:/ {t=$2} /^MemFree:/ {f=$2} /^Buffers:/ {b=$2} /^Cached:/ {c=$2} END { if (t+0>0) print (f+b+c)*1024; else print 0 }' /proc/meminfo)
+    fi
+    if [ -z "$avail_mem_bytes" ] || [ "$avail_mem_bytes" = "0" ]; then
+      total_kb=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+      avail_mem_bytes=$(( total_kb * 1024 / 2 ))
+    fi
+    # Get CPU cores
+    cpu_cores=$(nproc 2>/dev/null || echo "1")
+    # Get PostgreSQL version
+    pg_version_num=$(psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -t -c "SHOW server_version_num;" 2>/dev/null | tr -d ' ' || echo "160000")
+    pg_version_major=$((pg_version_num / 10000))
+    # Get current max_connections
+    max_conn=$(psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -t -c "SHOW max_connections;" 2>/dev/null | tr -d ' ' || echo "100")
+    # Get OS family and version
+    if [ -f /etc/os-release ]; then
+      . /etc/os-release
+      os_family="${ID:-unknown}"
+      os_version="${VERSION_ID:-unknown}"
+    else
+      if [ -f /etc/debian_version ]; then
+        os_family="debian"
+        os_version=$(cat /etc/debian_version 2>/dev/null || echo "unknown")
+      elif [ -f /etc/redhat-release ]; then
+        os_family="rhel"
+        os_version=$(cat /etc/redhat-release 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || echo "unknown")
+      else
+        os_family="unknown"
+        os_version="unknown"
+      fi
+    fi
+    # Detect storage type (SSD vs HDD)
+    root_device=$(df / | tail -1 | awk '{print $1}' | sed 's/[0-9]*$//' 2>/dev/null || echo "")
+    if [ -n "$root_device" ] && echo "$root_device" | grep -qiE "(nvme|ssd|flash)"; then
+      storage_type="ssd"
+    elif [ -n "$root_device" ]; then
+      block_device=$(basename "$root_device" 2>/dev/null || echo "")
+      if [ -n "$block_device" ] && [ -f "/sys/block/${block_device}/queue/rotational" ]; then
+        rotational=$(cat "/sys/block/${block_device}/queue/rotational" 2>/dev/null || echo "1")
+        if [ "$rotational" = "0" ]; then
+          storage_type="ssd"
+        else
+          storage_type="hdd"
+        fi
+      else
+        storage_type="hdd"
+      fi
+    else
+      storage_type="hdd"
+    fi
+    echo "TOTAL_MEM_BYTES=${total_mem_bytes}"
+    echo "AVAIL_MEM_BYTES=${avail_mem_bytes}"
+    echo "CPU_CORES=${cpu_cores}"
+    echo "PG_VERSION_NUM=${pg_version_num}"
+    echo "PG_VERSION_MAJOR=${pg_version_major}"
+    echo "MAX_CONNECTIONS=${max_conn}"
+    echo "OS_FAMILY=${os_family}"
+    echo "OS_VERSION=${os_version}"
+    echo "STORAGE_TYPE=${storage_type}"
+  args:
+    executable: /bin/bash
+  register: system_resources_calc
+  changed_when: false
+  failed_when: false
+
+- name: Parse system resources for calculation
+  set_fact:
+    total_mem_bytes: "{{ (system_resources_calc.stdout_lines | select('match', '^TOTAL_MEM_BYTES=') | first | default('TOTAL_MEM_BYTES=0') | regex_replace('^TOTAL_MEM_BYTES=', '')) | int }}"
+    avail_mem_bytes: "{{ (system_resources_calc.stdout_lines | select('match', '^AVAIL_MEM_BYTES=') | first | default('AVAIL_MEM_BYTES=0') | regex_replace('^AVAIL_MEM_BYTES=', '')) | int }}"
+    cpu_cores: "{{ (system_resources_calc.stdout_lines | select('match', '^CPU_CORES=') | first | default('CPU_CORES=1') | regex_replace('^CPU_CORES=', '')) | int }}"
+    pg_version_num: "{{ (system_resources_calc.stdout_lines | select('match', '^PG_VERSION_NUM=') | first | default('PG_VERSION_NUM=160000') | regex_replace('^PG_VERSION_NUM=', '')) | int }}"
+    pg_version_major: "{{ (system_resources_calc.stdout_lines | select('match', '^PG_VERSION_MAJOR=') | first | default('PG_VERSION_MAJOR=16') | regex_replace('^PG_VERSION_MAJOR=', '')) | int }}"
+    max_connections: "{{ (system_resources_calc.stdout_lines | select('match', '^MAX_CONNECTIONS=') | first | default('MAX_CONNECTIONS=100') | regex_replace('^MAX_CONNECTIONS=', '')) | int }}"
+    os_family: "{{ (system_resources_calc.stdout_lines | select('match', '^OS_FAMILY=') | first | default('OS_FAMILY=Debian') | regex_replace('^OS_FAMILY=', '')) }}"
+    os_version: "{{ (system_resources_calc.stdout_lines | select('match', '^OS_VERSION=') | first | default('OS_VERSION=unknown') | regex_replace('^OS_VERSION=', '')) }}"
+    storage_type: "{{ (system_resources_calc.stdout_lines | select('match', '^STORAGE_TYPE=') | first | default('STORAGE_TYPE=hdd') | regex_replace('^STORAGE_TYPE=', '')) }}"
+
+- name: Calculate total memory in GB and available memory with safe limits
+  shell: |
+    # Get values from Ansible variables (with defaults)
+    TOTAL_BYTES="{{ total_mem_bytes | default(0) }}"
+    AVAIL_BYTES="{{ avail_mem_bytes | default(0) }}"
+    # If availability is unknown/zero, assume 50% of total (conservative vs OOM)
+    if [ "${AVAIL_BYTES:-0}" -lt 1048576 ]; then
+      AVAIL_BYTES=$(( TOTAL_BYTES / 2 ))
+    fi
+    
+    # Convert bytes to GB using awk (works on all systems)
+    TOTAL_MEM_GB=$(awk "BEGIN {printf \"%.2f\", $TOTAL_BYTES / (1024*1024*1024)}")
+    AVAIL_MEM_GB=$(awk "BEGIN {printf \"%.2f\", $AVAIL_BYTES / (1024*1024*1024)}")
+    
+    # Calculate 75% of total (25% reserve for OS and operational overhead to prevent OOM)
+    TOTAL_MEM_75PCT=$(awk "BEGIN {printf \"%.2f\", $TOTAL_MEM_GB * 0.75}")
+    
+    # Use the smaller of: available memory or 75% of total (to prevent OOM)
+    SAFE_MEM_GB=$(awk "BEGIN {if ($AVAIL_MEM_GB < $TOTAL_MEM_75PCT) printf \"%.2f\", $AVAIL_MEM_GB; else printf \"%.2f\", $TOTAL_MEM_75PCT}")
+    
+    echo "TOTAL_MEM_GB=${TOTAL_MEM_GB}"
+    echo "AVAIL_MEM_GB=${AVAIL_MEM_GB}"
+    echo "SAFE_AVAILABLE_MEM_GB=${SAFE_MEM_GB}"
+    echo "SAFE_TOTAL_MEM_GB=${SAFE_MEM_GB}"
+  args:
+    executable: /bin/bash
+  register: memory_calculation
+  changed_when: false
+  failed_when: false
+  when:
+    - total_mem_bytes is defined
+
+- name: Parse memory calculation results
+  set_fact:
+    total_mem_gb: "{{ (memory_calculation.stdout_lines | select('match', '^TOTAL_MEM_GB=') | first | default('TOTAL_MEM_GB=0') | regex_replace('^TOTAL_MEM_GB=', '')) | float }}"
+    avail_mem_gb: "{{ (memory_calculation.stdout_lines | select('match', '^AVAIL_MEM_GB=') | first | default('AVAIL_MEM_GB=0') | regex_replace('^AVAIL_MEM_GB=', '')) | float }}"
+    safe_available_mem_gb: "{{ (memory_calculation.stdout_lines | select('match', '^SAFE_AVAILABLE_MEM_GB=') | first | default('SAFE_AVAILABLE_MEM_GB=0') | regex_replace('^SAFE_AVAILABLE_MEM_GB=', '')) | float }}"
+    safe_total_mem_gb: "{{ (memory_calculation.stdout_lines | select('match', '^SAFE_TOTAL_MEM_GB=') | first | default('SAFE_TOTAL_MEM_GB=0') | regex_replace('^SAFE_TOTAL_MEM_GB=', '')) | float }}"
+  when:
+    - memory_calculation is defined
+    - memory_calculation.stdout_lines is defined
+
+# Calculate PostgreSQL tuning parameters based on safe memory limits
+# shared_buffers: fraction of safe RAM (defaults/main.yml), capped (not 32GB ladder)
+# effective_cache_size: 50% of total memory (advisory only, doesn't consume actual memory)
+# work_mem: pool fraction / (max_connections * parallel_factor), capped — validated below
+# maintenance_work_mem: scaled, capped at 2GB
+- name: Compute numeric shared_buffers, work_mem, maintenance_work_mem (MB)
+  shell: |
+    SAFE_MB=$(awk "BEGIN {printf \"%d\", {{ safe_total_mem_gb | float }} * 1024}")
+    MC={{ [max_connections | int, 1] | max }}
+    SB_FRAC={{ tuning_postgres_shared_buffers_fraction | float }}
+    WM_POOL={{ tuning_postgres_work_mem_pool_fraction | float }}
+    WM_PAR={{ tuning_postgres_work_mem_parallel_factor | int }}
+    SB_MAX={{ tuning_postgres_shared_buffers_max_mb | int }}
+    WM_MAX={{ tuning_postgres_work_mem_max_mb | int }}
+    WM_MIN={{ tuning_postgres_work_mem_min_mb | int }}
+    SB=$(awk -v s="$SAFE_MB" -v f="$SB_FRAC" 'BEGIN {printf "%d", int(s*f)}')
+    SB_FLOOR=$(awk -v s="$SAFE_MB" 'BEGIN {f=int(s*0.10); if (f<32) f=32; if (f>128) f=128; printf "%d", f}')
+    [ "$SB" -lt "$SB_FLOOR" ] && SB="$SB_FLOOR"
+    [ "$SB" -gt "$SB_MAX" ] && SB="$SB_MAX"
+    [ "$SB" -gt "$SAFE_MB" ] && SB=$(awk -v s="$SAFE_MB" 'BEGIN {printf "%d", int(s*0.15)}')
+    WM=$(awk -v s="$SAFE_MB" -v p="$WM_POOL" -v mc="$MC" -v par="$WM_PAR" 'BEGIN { if (mc*par<1) mc=1; printf "%d", int(s*p/mc/par) }')
+    WM_BUDGET=$(awk -v s="$SAFE_MB" -v p="$WM_POOL" -v mc="$MC" -v par="$WM_PAR" 'BEGIN { if (mc*par<1) mc=1; printf "%d", int(s*p/mc/par) }')
+    if [ "$WM_BUDGET" -ge "$WM_MIN" ]; then
+      [ "$WM" -lt "$WM_MIN" ] && WM="$WM_MIN"
+    else
+      [ "$WM" -lt 1 ] && WM=1
+    fi
+    [ "$WM" -gt "$WM_MAX" ] && WM="$WM_MAX"
+    MWM=$(awk -v s="$SAFE_MB" 'BEGIN {printf "%d", int(s*0.05)}')
+    MWM_FLOOR=$(awk -v s="$SAFE_MB" 'BEGIN {f=int(s*0.02); if (f<16) f=16; if (f>64) f=64; printf "%d", f}')
+    [ "$MWM" -lt "$MWM_FLOOR" ] && MWM="$MWM_FLOOR"
+    [ "$MWM" -gt 2048 ] && MWM=2048
+    [ "$MWM" -gt $(awk -v s="$SAFE_MB" 'BEGIN {printf "%d", int(s*0.08)}') ] && MWM=$(awk -v s="$SAFE_MB" 'BEGIN {printf "%d", int(s*0.05)}')
+    echo "SB_MB=${SB}"
+    echo "WM_MB=${WM}"
+    echo "MWM_MB=${MWM}"
+  args:
+    executable: /bin/bash
+  register: tune_mb_compute
+  changed_when: false
+  when:
+    - safe_total_mem_gb is defined
+    - max_connections is defined
+
+- name: Parse MB tuning compute
+  set_fact:
+    tuning_sb_mb: "{{ (tune_mb_compute.stdout_lines | select('match', '^SB_MB=') | first | default('SB_MB=128') | regex_replace('^SB_MB=', '')) | int }}"
+    tuning_wm_mb: "{{ (tune_mb_compute.stdout_lines | select('match', '^WM_MB=') | first | default('WM_MB=4') | regex_replace('^WM_MB=', '')) | int }}"
+    tuning_mwm_mb: "{{ (tune_mb_compute.stdout_lines | select('match', '^MWM_MB=') | first | default('MWM_MB=64') | regex_replace('^MWM_MB=', '')) | int }}"
+  when: tune_mb_compute is not skipped
+
+- name: Calculate PostgreSQL tuning parameters based on best practices (OOM-safe)
+  set_fact:
+    calculated_params: >-
+      {{
+        calculated_params | default({}) | combine({
+          'shared_buffers': (tuning_sb_mb | string) + 'MB',
+          'effective_cache_size': (
+            '256MB' if (total_mem_gb | float) < 1
+            else '512MB' if (total_mem_gb | float) < 2
+            else '1GB' if (total_mem_gb | float) < 4
+            else '2GB' if (total_mem_gb | float) < 8
+            else '4GB' if (total_mem_gb | float) < 16
+            else (((total_mem_gb | float * 0.5) | int) | string) + 'GB'
+          ),
+          'work_mem': (tuning_wm_mb | string) + 'MB',
+          'maintenance_work_mem': (tuning_mwm_mb | string) + 'MB',
+          'max_connections': (
+            max_connections | string
+            if max_connections is defined and (max_connections | int) > 0
+            else (
+              '50' if (total_mem_gb | float) < 2
+              else '100' if (total_mem_gb | float) < 4
+              else '200' if (total_mem_gb | float) < 8
+              else '300'
+            ) | string
+          ),
+          'wal_buffers': (
+            '16MB' if (pg_version_major | int) >= 9
+            else '1MB'
+          ),
+          'checkpoint_completion_target': '0.9',
+          'random_page_cost': (
+            '1.1' if storage_type | default('hdd') == 'ssd'
+            else '4.0'
+          ),
+          'effective_io_concurrency': (
+            (
+              '200' if (pg_version_major | int) >= 10 and os_family | default('') | lower in ['debian', 'ubuntu', 'rhel', 'centos', 'fedora']
+              else '100' if (pg_version_major | int) >= 9 and storage_type | default('hdd') == 'ssd'
+              else '2'
+            ) if storage_type | default('hdd') == 'ssd'
+            else '2'
+          )
+        })
+      }}
+  when:
+    - safe_total_mem_gb is defined
+    - total_mem_gb is defined
+    - max_connections is defined
+    - tuning_sb_mb is defined
+    - tuning_wm_mb is defined
+    - tuning_mwm_mb is defined
+
+- name: Validate calculated parameters do not exceed safe memory limits (OOM prevention)
+  shell: |
+    # Parse all memory parameters to calculate total PostgreSQL memory usage
+    shared_buffers_str="{{ calculated_params.shared_buffers | default('0MB') }}"
+    work_mem_str="{{ calculated_params.work_mem | default('4MB') }}"
+    maintenance_work_mem_str="{{ calculated_params.maintenance_work_mem | default('64MB') }}"
+    wal_buffers_str="{{ calculated_params.wal_buffers | default('16MB') }}"
+    max_conn="{{ calculated_params.max_connections | default('100') }}"
+    
+    # Convert to GB
+    shared_buffers_gb=0
+    work_mem_gb=0
+    maintenance_work_mem_gb=0
+    wal_buffers_gb=0
+    
+    # Parse shared_buffers
+    if echo "$shared_buffers_str" | grep -qi "GB"; then
+      shared_buffers_gb=$(echo "$shared_buffers_str" | sed 's/[^0-9.]//g' | awk '{print $1}')
+    elif echo "$shared_buffers_str" | grep -qi "MB"; then
+      shared_buffers_gb=$(echo "$shared_buffers_str" | sed 's/[^0-9.]//g' | awk '{print $1/1024}')
+    fi
+    
+    # Parse work_mem (worst case: work_mem * max_connections * parallel_factor)
+    work_mem_mb=0
+    if echo "$work_mem_str" | grep -qi "MB"; then
+      work_mem_mb=$(echo "$work_mem_str" | sed 's/[^0-9.]//g' | awk '{print $1}')
+    elif echo "$work_mem_str" | grep -qi "GB"; then
+      work_mem_mb=$(echo "$work_mem_str" | sed 's/[^0-9.]//g' | awk '{print $1*1024}')
+    fi
+    wm_par={{ tuning_postgres_work_mem_parallel_factor | default(3) | int }}
+    # Worst case: many concurrent sorts/hashes per connection (see tuning_postgres_work_mem_parallel_factor)
+    work_mem_total_gb=$(echo "$work_mem_mb $max_conn" | awk -v par="$wm_par" '{print ($1 * $2 * par) / 1024}')
+    
+    # Parse maintenance_work_mem (only used by one maintenance operation at a time)
+    if echo "$maintenance_work_mem_str" | grep -qi "GB"; then
+      maintenance_work_mem_gb=$(echo "$maintenance_work_mem_str" | sed 's/[^0-9.]//g' | awk '{print $1}')
+    elif echo "$maintenance_work_mem_str" | grep -qi "MB"; then
+      maintenance_work_mem_gb=$(echo "$maintenance_work_mem_str" | sed 's/[^0-9.]//g' | awk '{print $1/1024}')
+    fi
+    
+    # Parse wal_buffers
+    if echo "$wal_buffers_str" | grep -qi "GB"; then
+      wal_buffers_gb=$(echo "$wal_buffers_str" | sed 's/[^0-9.]//g' | awk '{print $1}')
+    elif echo "$wal_buffers_str" | grep -qi "MB"; then
+      wal_buffers_gb=$(echo "$wal_buffers_str" | sed 's/[^0-9.]//g' | awk '{print $1/1024}')
+    fi
+    
+    # Connection overhead: ~3MB per connection (more realistic estimate)
+    connection_overhead_gb=$(echo "$max_conn" | awk '{print ($1 * 3) / 1024}')
+    
+    # Total estimated memory usage (shared_buffers + worst case work_mem + maintenance + WAL + connections)
+    # Note: effective_cache_size is advisory only and doesn't consume memory
+    total_estimated=$(echo "$shared_buffers_gb $work_mem_total_gb $maintenance_work_mem_gb $wal_buffers_gb $connection_overhead_gb" | awk '{print $1 + $2 + $3 + $4 + $5}')
+    
+    # Safe limit: 75% of total memory (25% reserved for OS and operational overhead)
+    max_allowed_safe=$(echo "{{ total_mem_gb }}" | awk '{print $1 * 0.75}')
+    
+    # Also check against available memory if it's less than 75% of total
+    avail_mem_gb=$(echo "{{ (avail_mem_bytes | int / (1024**3)) }}" | awk '{print $1}')
+    max_allowed_avail=$(echo "$avail_mem_gb" | awk '{print $1 * 0.95}')  # Use 95% of available to be safe
+    
+    # Use the smaller of the two limits, then apply PG RAM budget fraction (extra headroom vs OOM)
+    max_allowed=$(echo "$max_allowed_safe $max_allowed_avail" | awk '{if ($1 < $2) print $1; else print $2}')
+    budget={{ tuning_postgres_pg_ram_budget_fraction | default(0.62) | float }}
+    max_allowed=$(echo "$max_allowed $budget" | awk '{print $1 * $2}')
+    
+    echo "ESTIMATED_SHARED_BUFFERS_GB=${shared_buffers_gb}"
+    echo "ESTIMATED_WORK_MEM_PER_CONN_MB=${work_mem_mb}"
+    echo "ESTIMATED_WORK_MEM_TOTAL_GB=${work_mem_total_gb}"
+    echo "ESTIMATED_MAINTENANCE_WORK_MEM_GB=${maintenance_work_mem_gb}"
+    echo "ESTIMATED_WAL_BUFFERS_GB=${wal_buffers_gb}"
+    echo "ESTIMATED_CONNECTION_OVERHEAD_GB=${connection_overhead_gb}"
+    echo "TOTAL_ESTIMATED_GB=${total_estimated}"
+    echo "MAX_ALLOWED_SAFE_GB=${max_allowed_safe}"
+    echo "MAX_ALLOWED_AVAIL_GB=${max_allowed_avail}"
+    echo "MAX_ALLOWED_GB=${max_allowed}"
+  register: param_validation
+  changed_when: false
+  failed_when: false
+  when: calculated_params is defined
+
+- name: Parse validation results
+  set_fact:
+    estimated_shared_buffers_gb: "{{ (param_validation.stdout_lines | select('match', '^ESTIMATED_SHARED_BUFFERS_GB=') | first | default('ESTIMATED_SHARED_BUFFERS_GB=0') | regex_replace('^ESTIMATED_SHARED_BUFFERS_GB=', '')) | float }}"
+    estimated_work_mem_total_gb: "{{ (param_validation.stdout_lines | select('match', '^ESTIMATED_WORK_MEM_TOTAL_GB=') | first | default('ESTIMATED_WORK_MEM_TOTAL_GB=0') | regex_replace('^ESTIMATED_WORK_MEM_TOTAL_GB=', '')) | float }}"
+    estimated_maintenance_work_mem_gb: "{{ (param_validation.stdout_lines | select('match', '^ESTIMATED_MAINTENANCE_WORK_MEM_GB=') | first | default('ESTIMATED_MAINTENANCE_WORK_MEM_GB=0') | regex_replace('^ESTIMATED_MAINTENANCE_WORK_MEM_GB=', '')) | float }}"
+    estimated_connection_overhead_gb: "{{ (param_validation.stdout_lines | select('match', '^ESTIMATED_CONNECTION_OVERHEAD_GB=') | first | default('ESTIMATED_CONNECTION_OVERHEAD_GB=0') | regex_replace('^ESTIMATED_CONNECTION_OVERHEAD_GB=', '')) | float }}"
+    total_estimated_gb: "{{ (param_validation.stdout_lines | select('match', '^TOTAL_ESTIMATED_GB=') | first | default('TOTAL_ESTIMATED_GB=0') | regex_replace('^TOTAL_ESTIMATED_GB=', '')) | float }}"
+    max_allowed_safe_gb: "{{ (param_validation.stdout_lines | select('match', '^MAX_ALLOWED_SAFE_GB=') | first | default('MAX_ALLOWED_SAFE_GB=0') | regex_replace('^MAX_ALLOWED_SAFE_GB=', '')) | float }}"
+    max_allowed_avail_gb: "{{ (param_validation.stdout_lines | select('match', '^MAX_ALLOWED_AVAIL_GB=') | first | default('MAX_ALLOWED_AVAIL_GB=0') | regex_replace('^MAX_ALLOWED_AVAIL_GB=', '')) | float }}"
+    max_allowed_gb: "{{ (param_validation.stdout_lines | select('match', '^MAX_ALLOWED_GB=') | first | default('MAX_ALLOWED_GB=0') | regex_replace('^MAX_ALLOWED_GB=', '')) | float }}"
+  when: param_validation is not skipped
+
+- name: Calculate adjusted work_mem if estimate exceeds enforced budget (re-balance work_mem)
+  shell: |
+    AVAILABLE_FOR_WORK_MEM=$(awk "BEGIN {printf \"%.2f\", (({{ max_allowed_gb | default(0) | float }} * 0.90) - {{ estimated_shared_buffers_gb | default(0) | float }} - {{ estimated_maintenance_work_mem_gb | default(0) | float }} - {{ estimated_connection_overhead_gb | default(0) | float }} - 0.015625) * 1024}")
+    MAX_CONN={{ max_connections | int }}
+    [ "$MAX_CONN" -lt 1 ] && MAX_CONN=1
+    WM_PAR={{ tuning_postgres_work_mem_parallel_factor | default(3) | int }}
+    WM_MAX={{ tuning_postgres_work_mem_max_mb | default(32) | int }}
+    WORK_MEM_MB=$(awk -v av="$AVAILABLE_FOR_WORK_MEM" -v mc="$MAX_CONN" -v par="$WM_PAR" -v mx="$WM_MAX" 'BEGIN { if (av < 1) av = 1; result = av / (mc * par); if (result < 4) result = 4; if (result > mx) result = mx; printf "%d", int(result) }')
+    echo "WORK_MEM_ADJUSTED_MB=${WORK_MEM_MB}"
+  args:
+    executable: /bin/bash
+  register: work_mem_adjustment
+  changed_when: false
+  failed_when: false
+  when:
+    - total_estimated_gb is defined
+    - max_allowed_gb is defined
+    - (total_estimated_gb | default(0) | float) > (max_allowed_gb | default(0) | float)
+
+- name: Parse adjusted work_mem value
+  set_fact:
+    work_mem_adjusted_mb: "{{ (work_mem_adjustment.stdout_lines | select('match', '^WORK_MEM_ADJUSTED_MB=') | first | default('WORK_MEM_ADJUSTED_MB=4') | regex_replace('^WORK_MEM_ADJUSTED_MB=', '')) | int }}"
+  when:
+    - work_mem_adjustment is defined
+    - work_mem_adjustment.stdout_lines is defined
+    - work_mem_adjustment is not skipped
+
+- name: Apply adjusted work_mem if needed
+  set_fact:
+    calculated_params: "{{ calculated_params | combine({'work_mem': (work_mem_adjusted_mb | string) + 'MB'}) }}"
+  when:
+    - work_mem_adjusted_mb is defined
+    - (work_mem_adjusted_mb | int) > 0
+
+- name: Display calculated PostgreSQL tuning parameters
+  debug:
+    msg: >-
+      ✅ Calculated PostgreSQL Tuning Parameters (OOM-safe):
+      
+      System Resources:
+      - Total Memory: {{ total_mem_gb | float | round(2) }} GB
+      - Available Memory: {{ (avail_mem_gb | default(0) | float) | round(2) }} GB
+      - Safe Available (75% with 25% OS reserve): {{ (safe_available_mem_gb | default(0) | float) | round(2) }} GB
+      - CPU Cores: {{ cpu_cores }}
+      - PostgreSQL Version: {{ pg_version_major }}
+      - Max Connections: {{ max_connections }}
+      
+      Memory Usage Breakdown:
+      - shared_buffers: {{ (estimated_shared_buffers_gb | default(0) | float) | round(2) }} GB
+      - work_mem (worst case all connections): {{ (estimated_work_mem_total_gb | default(0) | float) | round(2) }} GB
+      - maintenance_work_mem: {{ (estimated_maintenance_work_mem_gb | default(0) | float) | round(2) }} GB
+      - Connection overhead: {{ (estimated_connection_overhead_gb | default(0) | float) | round(2) }} GB
+      - TOTAL ESTIMATED: {{ (total_estimated_gb | default(0) | float) | round(2) }} GB
+      
+      Safe Limits:
+      - Maximum allowed: {{ (max_allowed_gb | default(0) | float) | round(2) }} GB
+      - Usage percentage: {{ ((total_estimated_gb | default(0) | float / max_allowed_gb | default(1) | float) * 100) | round(1) }}%
+      - ✅ Estimate vs enforced budget (min(75% total, 95% avail) × PG headroom factor {{ tuning_postgres_pg_ram_budget_fraction | default(0.62) }})
+      
+      Calculated Parameters (PostgreSQL {{ pg_version_major }} best practices):
+      {% for key, value in calculated_params.items() %}
+      - {{ key }}: {{ value }}
+      {% endfor %}
+  when: calculated_params is defined

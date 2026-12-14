@@ -1,0 +1,160 @@
+---
+# OS Baseline Role
+# Handles basic OS configuration: time sync, firewall, SELinux/AppArmor
+
+# ============================================
+# TEMPORARY DIRECTORIES
+# ============================================
+- name: Ensure temporary directories exist and are writable
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "1777"
+    owner: root
+    group: root
+  loop:
+    - /tmp
+    - /var/tmp
+    - /opt/tmp
+  ignore_errors: yes
+  when: ansible_os_family != "Darwin"
+
+# ============================================
+# TIME SYNCHRONIZATION
+# ============================================
+- name: Install chrony (Linux)
+  become: yes
+  package:
+    name: chrony
+    state: present
+  when: ansible_os_family != "Darwin"
+
+- name: Ensure chrony is running (Linux)
+  become: yes
+  service:
+    name: chrony
+    state: started
+    enabled: true
+  when: ansible_os_family != "Darwin"
+
+- name: Skip chrony on macOS (macOS has built-in time sync)
+  debug:
+    msg: "Skipping chrony installation on macOS - system uses built-in time synchronization"
+  when: ansible_os_family == "Darwin"
+
+# ============================================
+# FIREWALL CONFIGURATION
+# ============================================
+# Lab Docker images often omit ufw — never fail the play for that.
+- name: Check whether ufw binary exists (Debian/Ubuntu)
+  become: yes
+  command: which ufw
+  register: ufw_bin
+  changed_when: false
+  failed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Disable firewall (ufw - Ubuntu/Debian)
+  become: yes
+  ufw:
+    state: disabled
+  when:
+    - ansible_os_family == "Debian"
+    - disable_firewall | default(false)
+    - (ufw_bin.rc | default(1)) == 0
+  failed_when: false
+
+- name: Skip ufw disable when binary missing (lab)
+  debug:
+    msg: "ufw not installed — skipping firewall disable (common on lab containers)"
+  when:
+    - ansible_os_family == "Debian"
+    - disable_firewall | default(false)
+    - (ufw_bin.rc | default(1)) != 0
+
+- name: Disable firewall (firewalld - RHEL/CentOS)
+  become: yes
+  systemd:
+    name: firewalld
+    state: stopped
+    enabled: no
+  when:
+    - ansible_os_family == "RedHat"
+    - disable_firewall | default(false)
+  failed_when: false
+
+- name: Configure firewall rules for database ports (ufw - Ubuntu/Debian)
+  become: yes
+  ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop:
+    - "{{ postgresql_port | default(5432) }}"
+    - "{{ (postgresql_port | default(5432)) + 8000 }}"  # Patroni REST API
+    - "2379"  # Etcd client
+    - "2380"  # Etcd peer
+    - "6432"  # PgBouncer
+  when:
+    - ansible_os_family == "Debian"
+    - not (disable_firewall | default(false))
+    - (ufw_bin.rc | default(1)) == 0
+  failed_when: false
+
+- name: Configure firewall rules for database ports (firewalld - RHEL/CentOS)
+  become: yes
+  firewalld:
+    port: "{{ item }}/tcp"
+    permanent: yes
+    state: enabled
+    immediate: yes
+  loop:
+    - "{{ postgresql_port | default(5432) }}"
+    - "{{ (postgresql_port | default(5432)) + 8000 }}"  # Patroni REST API
+    - "2379"  # Etcd client
+    - "2380"  # Etcd peer
+    - "6432"  # PgBouncer
+  when:
+    - ansible_os_family == "RedHat"
+    - not (disable_firewall | default(false))
+  ignore_errors: yes
+
+# ============================================
+# SELINUX/APPARMOR CONFIGURATION
+# ============================================
+- name: Set SELinux to permissive mode
+  become: yes
+  selinux:
+    state: permissive
+  when:
+    - ansible_selinux.status != "disabled"
+    - disable_selinux | default(false)
+  ignore_errors: yes
+
+- name: Disable SELinux permanently (if requested)
+  become: yes
+  lineinfile:
+    path: /etc/selinux/config
+    regexp: '^SELINUX='
+    line: 'SELINUX=permissive'
+    backup: yes
+  when:
+    - ansible_selinux.status != "disabled"
+    - disable_selinux | default(false)
+  ignore_errors: yes
+
+- name: Set AppArmor to permissive mode (Ubuntu/Debian)
+  become: yes
+  shell: |
+    aa-complain /usr/sbin/postgres || true
+    systemctl reload apparmor || true
+  when:
+    - ansible_os_family == "Debian"
+    - disable_selinux | default(false)
+  ignore_errors: yes
+
+
+
+
+

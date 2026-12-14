@@ -1,0 +1,167 @@
+---
+# Redis Replica (Master-Slave) Setup
+
+- name: Ensure /opt/tmp exists and is writable
+  become: yes
+  file:
+    path: /opt/tmp
+    state: directory
+    mode: '1777'
+    owner: root
+    group: root
+  failed_when: false
+
+- name: Display Redis Replica configuration
+  debug:
+    msg: |
+      Setting up Redis Replication:
+        Node Role: {{ redis_role | default('master') }}
+        {% if redis_role == 'replica' %}
+        Master Host: {{ redis_master_host }}
+        Master Port: {{ redis_master_port | default(6379) }}
+        {% endif %}
+        Total Nodes: {{ redis_nodes | default([]) | length }}
+
+- name: Normalize Redis port (Ansible-side)
+  set_fact:
+    redis_port_effective: >-
+      {% set p = (redis_port | default(6379)) | int %}
+      {{ p if (p >= 1024 and p <= 65535) else 6379 }}
+
+# Install Redis package/tuning first so exporter download failures cannot leave
+# Ubuntu package defaults (bind 127.0.0.1) in place.
+- name: Include Redis common tasks
+  include_role:
+    name: redis_common
+  vars:
+    redis_port: "{{ redis_port_effective }}"
+
+# Configure Redis
+- name: Deploy Redis configuration
+  become: yes
+  template:
+    src: "../redis_common/templates/redis.conf.j2"
+    dest: "{{ redis_conf_dir | default('/etc/redis') }}/redis.conf"
+    owner: redis
+    group: redis
+    mode: '0640'
+  notify: Restart Redis
+
+# Create systemd override for data directory
+- name: Create systemd override directory
+  become: yes
+  file:
+    path: /etc/systemd/system/redis-server.service.d
+    state: directory
+    mode: '0755'
+
+- name: Create systemd override for Redis
+  become: yes
+  copy:
+    dest: /etc/systemd/system/redis-server.service.d/override.conf
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/redis-server {{ redis_conf_dir | default('/etc/redis') }}/redis.conf
+      ReadWriteDirectories=-{{ redis_data_dir | default('/var/lib/redis') }}
+      ReadWriteDirectories=-{{ redis_log_dir | default('/var/log/redis') }}
+    mode: '0644'
+  notify: Reload systemd
+
+# Ensure proper permissions
+- name: Set Redis data directory ownership
+  become: yes
+  file:
+    path: "{{ redis_data_dir | default('/var/lib/redis') }}"
+    state: directory
+    owner: redis
+    group: redis
+    mode: '0755'
+    recurse: yes
+
+# Flush handlers to restart Redis now
+- name: Flush handlers
+  meta: flush_handlers
+
+# Start and enable Redis
+- name: Enable and start Redis service
+  become: yes
+  systemd:
+    name: redis-server
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+# Wait for Redis to be ready (localhost; bind may be 0.0.0.0)
+- name: Wait for Redis to be ready
+  become: yes
+  wait_for:
+    port: "{{ redis_port_effective | default(6379) | int }}"
+    host: 127.0.0.1
+    delay: 2
+    timeout: 60
+
+# Verify Redis is running
+- name: Check Redis server status
+  become: yes
+  shell: |
+    redis-cli -p {{ redis_port_effective | default(6379) | int }} {% if redis_password is defined and redis_password != '' %}-a {{ redis_password }}{% endif %} PING
+  register: redis_ping
+  changed_when: false
+  failed_when: "'PONG' not in redis_ping.stdout"
+
+- name: Display Redis status
+  debug:
+    msg: "Redis {{ redis_role | default('master') }} is running: {{ redis_ping.stdout }}"
+
+# Verify replication status on replicas
+- name: Check replication status (replica only)
+  become: yes
+  shell: |
+    redis-cli -p {{ redis_port_effective | default(6379) | int }} {% if redis_password is defined and redis_password != '' %}-a {{ redis_password }}{% endif %} INFO replication
+  register: replication_info
+  when: redis_role == 'replica'
+  changed_when: false
+
+- name: Display replication status
+  debug:
+    var: replication_info.stdout_lines
+  when: redis_role == 'replica' and replication_info is defined
+
+# Exporters after Redis is healthy — never block replication setup
+- name: Install Prometheus exporters
+  block:
+    - name: Include prometheus_exporters role
+      include_role:
+        name: prometheus_exporters
+      vars:
+        prometheus_exporter_install_node: true
+        prometheus_exporter_install_redis: false
+        prometheus_exporter_install_postgres: false
+        prometheus_exporter_install_method: "auto"
+        node_exporter_port: 9100
+        node_exporter_version: "1.8.2"
+  rescue:
+    - name: Warn when Prometheus exporters fail
+      debug:
+        msg: "Prometheus exporters skipped (download/install failed). Redis itself is unaffected."
+
+- name: Start Redis Exporter
+  become: yes
+  systemd:
+    name: redis_exporter
+    state: started
+    enabled: yes
+  ignore_errors: yes
+
+- name: Redis Replica setup completed
+  debug:
+    msg: |
+      Redis {{ redis_role | default('master') }} setup completed!
+      - Port: {{ redis_port_effective | default(6379) }}
+      - Bind: {{ redis_bind | default('0.0.0.0') }}
+      - Max Memory: {{ redis_maxmemory_effective | default(redis_maxmemory) | default('1gb') }}
+      - Data Dir: {{ redis_data_dir | default('/var/lib/redis') }}
+      {% if redis_role == 'replica' %}
+      - Replicating from: {{ redis_master_host }}:{{ redis_master_port | default(6379) }}
+      {% endif %}

@@ -1,0 +1,61 @@
+---
+# Playbook untuk install Prometheus dan Vault Server
+# Bisa digunakan dengan inventory file untuk install di server terpisah
+# 
+# Usage examples:
+#   # Install di server backend (dari inventory)
+#   ansible-playbook -i inventory.yml install_prometheus_vault.yml --limit backend
+#
+#   # Install di server monitoring terpisah
+#   ansible-playbook -i inventory.yml install_prometheus_vault.yml --limit monitoring
+#
+#   # Install di localhost
+#   ansible-playbook -i "localhost," -c local install_prometheus_vault.yml
+
+- name: Install Prometheus and Vault Server
+  hosts: all
+  become: yes
+  vars:
+    prometheus_version: "2.53.1"
+    prometheus_port: 9090
+    vault_version: "1.16.0"
+    vault_port: 8200
+    vault_dev_mode: false
+    vault_ui_enabled: true
+
+  roles:
+    - role: prometheus_server
+      vars:
+        prometheus_skip_installation: false
+
+    - role: vault_server
+      vars:
+        vault_skip_installation: false
+
+  post_tasks:
+    - name: Display installation summary
+      debug:
+        msg: |
+          ============================================
+          Installation Summary for {{ inventory_hostname }}
+          ============================================
+          
+          Prometheus Server:
+            - Version: {{ prometheus_version }}
+            - Port: {{ prometheus_port }}
+            - URL: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ prometheus_port }}
+            - Status: Check with 'systemctl status prometheus'
+          
+          Vault Server:
+            - Version: {{ vault_version }}
+            - Port: {{ vault_port }}
+            - API URL: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ vault_port }}
+            - UI URL: http://{{ ansible_default_ipv4.address | default(ansible_host) }}:{{ vault_port }}/ui
+            - Status: Check with 'systemctl status vault'
+          
+          Next Steps:
+            1. Initialize Vault: vault operator init
+            2. Unseal Vault: vault operator unseal <key>
+            3. Configure Prometheus targets in /etc/prometheus/prometheus.yml
+          
+          ============================================

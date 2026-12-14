@@ -1,0 +1,33 @@
+---
+# Strategy 2: Smart mirror selection. Tests latency to all mirrors, uses fastest.
+# Use: pgedge_download_strategy: smart
+
+- name: Test latency to pgedge mirror {{ item.name }}
+  uri:
+    url: "{{ item.url }}"
+    method: HEAD
+    timeout: 10
+    status_code: [200, 301, 302]
+  register: pgedge_mirror_latency
+  failed_when: false
+  loop: "{{ pgedge_install_mirrors_smart }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Select fastest responding mirror
+  set_fact:
+    pgedge_fastest_mirror: "{{ (pgedge_mirror_latency.results | selectattr('failed', 'equalto', false) | sort(attribute='elapsed') | list | first).item }}"
+  when: (pgedge_mirror_latency.results | selectattr('failed', 'equalto', false) | list | length) > 0
+
+- name: Fail when no mirror responded (smart strategy)
+  fail:
+    msg: "No pgedge mirror responded to HEAD request. Check connectivity and pgedge_install_mirrors_smart."
+  when: (pgedge_mirror_latency.results | selectattr('failed', 'equalto', false) | list | length) == 0
+
+- name: Download pgedge installer from fastest mirror ({{ pgedge_fastest_mirror.name }})
+  get_url:
+    url: "{{ pgedge_fastest_mirror.url }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+    timeout: 120
+  become: yes

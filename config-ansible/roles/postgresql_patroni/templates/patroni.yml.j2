@@ -1,0 +1,167 @@
+scope: {{ cluster_name }}
+namespace: /patroni
+
+{% set node_cfg = node_config | default({}) %}
+{# Resolve postgres_password - check multiple sources with fallback #}
+{% if postgres_password is defined and postgres_password %}
+{% set effective_postgres_password = postgres_password %}
+{% elif node_cfg.db_password is defined and node_cfg.db_password %}
+{% set effective_postgres_password = node_cfg.db_password %}
+{% else %}
+{% set effective_postgres_password = 'postgres' %}
+{% endif %}
+{# Resolve replication_password - check multiple sources with fallback #}
+{% if replication_password is defined and replication_password %}
+{% set effective_replication_password = replication_password %}
+{% elif node_cfg.replication_password is defined and node_cfg.replication_password %}
+{% set effective_replication_password = node_cfg.replication_password %}
+{% else %}
+{% set effective_replication_password = effective_postgres_password %}
+{% endif %}
+
+{# Prefer fact; fall back to inventory/ansible_host for lab containers without default route #}
+{% set _a4 = ansible_default_ipv4 | default({}) %}
+{% set _a4_addr = _a4['address'] | default('') %}
+{% set node_ip = _a4_addr
+    if (_a4_addr | length) > 0
+    else (
+      (inventory_hostname if inventory_hostname is match('^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$') else none)
+      or (ansible_host if (ansible_host is defined and ansible_host is match('^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$')) else none)
+      or '127.0.0.1'
+    ) %}
+restapi:
+  listen: 0.0.0.0:{{ patroni_rest_port | default(8008) }}
+  connect_address: {{ node_ip }}:{{ patroni_rest_port | default(8008) }}
+
+bootstrap:
+  dcs:
+    postgresql:
+      use_pg_rewind: true
+      pg_hba:
+        - local all all trust
+        - host all all 127.0.0.1/32 trust
+        - host replication postgres 127.0.0.1/32 trust
+        - host all all 0.0.0.0/0 md5
+        - host replication replicator 0.0.0.0/0 md5
+      parameters:
+        # Note: listen_addresses is managed by postgresql.listen, do not set here
+        # config_file should be in data directory for Patroni-managed clusters
+        config_file: '{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}/postgresql.conf'
+        wal_level: replica
+        hot_standby: on
+        wal_keep_size: '1600MB'
+        max_connections: 100
+        max_wal_senders: 5
+        max_replication_slots: 5
+        track_commit_timestamp: on
+        wal_log_hints: on
+        checkpoint_timeout: 15min
+        max_wal_size: '2GB'
+        shared_buffers: '{{ postgresql_shared_buffers | default("256MB") }}'
+        effective_cache_size: '{{ postgresql_effective_cache_size | default("1GB") }}'
+        maintenance_work_mem: '{{ postgresql_maintenance_work_mem | default("64MB") }}'
+        checkpoint_completion_target: 0.9
+        wal_buffers: '16MB'
+        default_statistics_target: 100
+        random_page_cost: 1.1
+        effective_io_concurrency: 200
+        work_mem: '4MB'
+        min_wal_size: '80MB'
+        shared_preload_libraries: 'pg_stat_statements{% if "timescaledb" in (extensions | default([])) %},timescaledb{% endif %}'
+        track_activity_query_size: 4096
+        track_io_timing: on
+        pg_stat_statements.max: 10000
+        pg_stat_statements.track: all
+        pg_stat_statements.save: on
+
+  initdb:
+    - encoding: UTF8
+    - locale: {{ postgresql_init_locale | default('en_US.UTF-8') }}
+    - data-checksums
+
+  pg_hba:
+    - local all all trust
+    - host all all 127.0.0.1/32 trust
+    - host replication postgres 127.0.0.1/32 trust
+    - host replication replicator 0.0.0.0/0 md5
+
+postgresql:
+  name: {{ inventory_hostname }}-{{ postgresql_port | default(5432) }}
+  listen: 0.0.0.0:{{ postgresql_port | default(5432) }}
+  connect_address: {{ node_ip }}:{{ postgresql_port | default(5432) }}
+  data_dir: {{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}
+  bin_dir: /usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin
+  pgpass: /var/lib/postgresql/.pgpass
+  authentication:
+    replication:
+      username: replicator
+      password: {{ effective_replication_password }}
+    superuser:
+      username: postgres
+      password: {{ effective_postgres_password }}
+  parameters:
+    unix_socket_directories: '/var/run/postgresql'
+    # Note: listen_addresses is managed by postgresql.listen (0.0.0.0:port), do not duplicate here
+    config_file: '{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}/postgresql.conf'
+    # Note: Patroni will automatically use unix socket when available (via unix_socket_directories)
+    # This allows connections without password during recovery mode when pg_hba.conf has 'local all all trust'
+{% if enable_ssl | default(false) %}
+    ssl: on
+    ssl_cert_file: '/var/lib/postgresql/ssl/server.crt'
+    ssl_key_file: '/var/lib/postgresql/ssl/server.key'
+    ssl_ca_file: '/var/lib/postgresql/ssl/ca.crt'
+{% endif %}
+    shared_preload_libraries: 'pg_stat_statements{% if "timescaledb" in (extensions | default([])) %},timescaledb{% endif %}'
+    track_activity_query_size: 4096
+    track_io_timing: on
+    pg_stat_statements.max: 10000
+    pg_stat_statements.track: all
+    pg_stat_statements.save: on
+
+{# Build all database nodes list for etcd cluster (ensure list to avoid list+int error) #}
+{% set _primary_list = primary_nodes if (primary_nodes is defined and primary_nodes is sequence and primary_nodes is not string) else ([primary_nodes] if primary_nodes is defined else []) %}
+{% set _replica_list = replica_nodes if (replica_nodes is defined and replica_nodes is sequence and replica_nodes is not string) else ([replica_nodes] if replica_nodes is defined else []) %}
+{% set all_db_nodes = _primary_list + _replica_list %}
+
+{# If only 2 DB nodes, add PgBouncer/HAProxy as 3rd etcd node for proper quorum #}
+{% set etcd_third_node = '' %}
+{% if all_db_nodes | length == 2 %}
+  {% if pgbouncer_node_ip is defined and pgbouncer_node_ip %}
+    {% set etcd_third_node = pgbouncer_node_ip %}
+  {% elif haproxy_node_ip is defined and haproxy_node_ip %}
+    {% set etcd_third_node = haproxy_node_ip %}
+  {% endif %}
+{% endif %}
+
+{# Build complete etcd nodes list #}
+{% if etcd_third_node %}
+  {% set etcd_nodes = all_db_nodes + [etcd_third_node] %}
+{% else %}
+  {% set etcd_nodes = all_db_nodes %}
+{% endif %}
+
+{% set raw_etcd_hosts = etcd_hosts | default(etcd_nodes) %}
+{% if raw_etcd_hosts is string %}
+{% set raw_etcd_hosts = [raw_etcd_hosts] %}
+{% endif %}
+{% if raw_etcd_hosts | length == 0 %}
+{% set raw_etcd_hosts = [node_ip] %}
+{% endif %}
+
+{# etcd cluster: {{ raw_etcd_hosts | length }} nodes #}
+{# Use etcd3 protocol for etcd v3.4+ (v2 API is disabled by default in modern etcd) #}
+etcd3:
+  hosts: {% for host in raw_etcd_hosts %}{% set host_ip = host if host is string else (host.ip if host.ip is defined else '') %}{% if host_ip %}{{ host_ip }}:2379{% if not loop.last %},{% endif %}{% endif %}{% endfor %}
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: {{ clonefrom | default(false) }}
+  nosync: false
+
+
+
+
+
+
+

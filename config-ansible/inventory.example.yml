@@ -1,0 +1,30 @@
+---
+# Example inventory — copy to inventory.yml and replace hosts/users.
+# Use documentation IPs (RFC 5737), not real infrastructure addresses.
+
+all:
+  children:
+    backend:
+      hosts:
+        backend-server:
+          ansible_host: 192.0.2.10
+          ansible_user: ubuntu
+          # ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+
+    monitoring:
+      hosts:
+        prometheus-server:
+          ansible_host: 192.0.2.20
+          ansible_user: ubuntu
+
+    vault:
+      hosts:
+        vault-server:
+          ansible_host: 192.0.2.21
+          ansible_user: ubuntu
+
+    prometheus_vault:
+      hosts:
+        backend-server:
+          ansible_host: 192.0.2.10
+          ansible_user: ubuntu

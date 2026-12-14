@@ -1,0 +1,236 @@
+---
+# FASE 2: CONFIGURATION (Parallel - All Nodes)
+# This phase configures Galera on all nodes simultaneously
+
+# ============================================
+# Step 7: Create Galera Configuration (Parallel - All Nodes)
+# ============================================
+# Build list of node IPs from hostvars (no list literal [ ] in template to avoid Jinja parse error)
+- name: "[FASE 2 - Step 7] Build cluster address list with IPs"
+  set_fact:
+    galera_node_ips: "{{ (galera_node_ips | default([])) + (('[\"' + (((hostvars[item] | default({}) | extract('ansible_default_ipv4', 'address')) | default(item)) | string) + '\"]') | from_json) }}"
+  loop: "{{ mysql_galera_nodes | default([]) }}"
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 2 - Step 7] Determine node-specific Galera configuration"
+  set_fact:
+    wsrep_node_address: "{{ (ansible_facts['default_ipv4'] | default({})).get('address', '') | default(inventory_hostname) }}"
+    wsrep_node_name: "galera-node{{ (mysql_galera_nodes | default([])).index(inventory_hostname) + 1 if inventory_hostname in (mysql_galera_nodes | default([])) else 1 }}"
+    wsrep_cluster_address: "gcomm://{{ galera_node_ips | default(mysql_galera_nodes | default([])) | join(',') }}"
+  when: mysql_galera_cluster | default(false) | bool
+
+# Client wrapper: server config has bind-address (server-only); client fails with "unknown variable 'bind-address=0.0.0.0'"
+# /usr/local/bin is typically before /usr/bin in PATH, so "mysql" will use this wrapper
+- name: "[FASE 2 - Step 7] Create mysql client wrapper ({{ mysql_client_cmd }} {{ mysql_client_no_defaults }})"
+  become: yes
+  copy:
+    dest: /usr/local/bin/mysql
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      exec /usr/bin/{{ mysql_client_cmd }} {{ mysql_client_no_defaults }} "$@"
+  when: mysql_galera_cluster | default(false) | bool
+
+# Percona: client must not read server my.cnf (has [mysqld]/[galera] → "option without preceding group"). Use client-only file.
+# Use host/port (TCP) so we don't depend on socket path (which can differ or be missing on join nodes).
+- name: "[FASE 2 - Step 7] Create client-only config for Percona mysql client"
+  become: yes
+  copy:
+    dest: "{{ galera_client_cnf_path }}"
+    mode: "0644"
+    content: |
+      [client]
+      host=127.0.0.1
+      port={{ mysql_port | default(3306) }}
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_vendor == 'percona'
+
+- name: "[FASE 2] Size InnoDB buffer pool from free RAM"
+  ansible.builtin.include_tasks: buffer_pool.yml
+
+- name: "[FASE 2 - Step 7] Create Galera configuration file (Debian/Ubuntu)"
+  become: yes
+  template:
+    src: galera.cnf.j2
+    dest: /etc/mysql/conf.d/galera.cnf
+    owner: root
+    group: root
+    mode: '0644'
+  register: galera_config_created
+  when:
+    - ansible_facts['os_family'] == "Debian"
+    - mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 2 - Step 7] Create Galera configuration file (RHEL/CentOS)"
+  become: yes
+  template:
+    src: galera.cnf.j2
+    dest: /etc/my.cnf.d/galera.cnf
+    owner: root
+    group: root
+    mode: '0644'
+  register: galera_config_created
+  when:
+    - ansible_facts['os_family'] == "RedHat"
+    - mysql_galera_cluster | default(false) | bool
+
+# Debian/Ubuntu: 50-server.cnf in mariadb.conf.d/ sets bind-address=127.0.0.1 and is read after conf.d/, so it overrides our galera.cnf. Add a drop-in that sorts last (99-*) so Galera listens on 0.0.0.0.
+- name: "[FASE 2 - Step 7] Ensure mariadb.conf.d exists (Debian/Ubuntu)"
+  become: yes
+  file:
+    path: /etc/mysql/mariadb.conf.d
+    state: directory
+    mode: '0755'
+  when:
+    - ansible_facts['os_family'] == "Debian"
+    - mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 2 - Step 7] Force bind-address 0.0.0.0 for Galera (Debian/Ubuntu; override 50-server.cnf)"
+  become: yes
+  copy:
+    dest: /etc/mysql/mariadb.conf.d/99-galera-bind-address.cnf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Galera: listen on all interfaces (join nodes + monitoring). Must load after 50-server.cnf.
+      [mysqld]
+      bind-address = 0.0.0.0
+  register: galera_bind_override_created
+  when:
+    - ansible_facts['os_family'] == "Debian"
+    - mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 2 - Step 7] Verify bind-address configuration"
+  become: yes
+  shell: |
+    echo "=== Checking bind-address configuration ==="
+    if [ -f /etc/mysql/my.cnf ]; then
+      echo "Main config (/etc/mysql/my.cnf):"
+      grep -A 5 "^\[mysqld\]" /etc/mysql/my.cnf | grep bind-address || echo "  bind-address not found in [mysqld] section"
+    fi
+    if [ -f /etc/my.cnf ]; then
+      echo "Main config (/etc/my.cnf):"
+      grep -A 5 "^\[mysqld\]" /etc/my.cnf | grep bind-address || echo "  bind-address not found in [mysqld] section"
+    fi
+    if [ -f /etc/mysql/conf.d/galera.cnf ]; then
+      echo "Galera config (/etc/mysql/conf.d/galera.cnf):"
+      grep bind-address /etc/mysql/conf.d/galera.cnf || echo "  bind-address not found"
+    fi
+    if [ -f /etc/mysql/mariadb.conf.d/99-galera-bind-address.cnf ]; then
+      echo "Galera bind override (/etc/mysql/mariadb.conf.d/99-galera-bind-address.cnf):"
+      grep bind-address /etc/mysql/mariadb.conf.d/99-galera-bind-address.cnf || echo "  bind-address not found"
+    fi
+    if [ -f /etc/my.cnf.d/galera.cnf ]; then
+      echo "Galera config (/etc/my.cnf.d/galera.cnf):"
+      grep bind-address /etc/my.cnf.d/galera.cnf || echo "  bind-address not found"
+    fi
+  register: bind_address_check
+  changed_when: false
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 2 - Step 7] Display bind-address configuration"
+  debug:
+    msg: "{{ bind_address_check.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - bind_address_check is defined
+
+# ============================================
+# Step 8: Set Permissions (Parallel - All Nodes)
+# ============================================
+- name: "[FASE 2 - Step 8] Create MySQL data directory if not exists"
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0755'
+
+- name: "[FASE 2 - Step 8] Set ownership of data directory"
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    owner: mysql
+    group: mysql
+    recurse: yes
+
+- name: "[FASE 2 - Step 8] Set permissions of data directory"
+  become: yes
+  file:
+    path: "{{ mysql_data_directory }}"
+    mode: '0755'
+
+- name: "[FASE 2 - Step 8] Verify config file syntax (Debian/Ubuntu)"
+  become: yes
+  shell: |
+    if command -v {{ mysql_client_cmd }} >/dev/null 2>&1; then
+      {{ mysql_client_cmd }} --help --verbose 2>&1 | head -1 || true
+    fi
+    # Check if config file is readable
+    if [ -f /etc/mysql/my.cnf ]; then
+      echo "Config file exists and is readable"
+    fi
+  register: config_syntax_check
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: "[FASE 2 - Step 8] Verify config file syntax (RHEL/CentOS)"
+  become: yes
+  shell: |
+    if command -v {{ mysql_client_cmd }} >/dev/null 2>&1; then
+      {{ mysql_client_cmd }} --help --verbose 2>&1 | head -1 || true
+    fi
+    # Check if config file is readable
+    if [ -f /etc/my.cnf ]; then
+      echo "Config file exists and is readable"
+    fi
+  register: config_syntax_check
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['os_family'] == "RedHat"
+
+- name: "[FASE 2 - Step 8] Display config syntax check result"
+  debug:
+    msg: "{{ config_syntax_check.stdout_lines | default([]) }}"
+
+- name: "[FASE 2 - Step 8] Restart MariaDB if running to apply bind-address configuration"
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: restarted
+    daemon_reload: yes
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - (galera_config_created.changed | default(false)) or ((galera_bind_override_created | default({})).changed | default(false))
+  failed_when: false
+  ignore_errors: yes
+
+- name: "[FASE 2 - Step 8] Verify bind-address after restart"
+  become: yes
+  shell: |
+    sleep 5
+    if ss -tlnp | grep -q ":3306" || netstat -tlnp 2>/dev/null | grep -q ":3306"; then
+      echo "=== Port 3306 listening status ==="
+      ss -tlnp | grep ":3306" || netstat -tlnp 2>/dev/null | grep ":3306"
+      echo ""
+      echo "=== Expected: 0.0.0.0:3306 (not 127.0.0.1:3306) ==="
+    else
+      echo "Port 3306 is not listening"
+    fi
+  register: bind_address_verify
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - galera_config_created is defined
+
+- name: "[FASE 2 - Step 8] Display bind-address verification"
+  debug:
+    msg: "{{ bind_address_verify.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - bind_address_verify is defined

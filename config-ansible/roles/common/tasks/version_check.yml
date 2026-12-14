@@ -1,0 +1,105 @@
+# ============================================================================
+# VERSION CHECK TASKS
+# Include this at the beginning of any role to validate OS and DB versions
+# ============================================================================
+
+- name: Load version matrix
+  include_vars:
+    file: "{{ playbook_dir }}/vars/version_matrix.yml"
+  ignore_errors: yes
+  register: version_matrix_load
+
+- name: Set default version matrix if not loaded
+  set_fact:
+    os_support_matrix: {}
+    codename_fallback_map: {}
+    postgresql_versions: {}
+    mariadb_versions: {}
+    mysql_versions: {}
+    redis_versions: {}
+    python_compatibility: {}
+  when: version_matrix_load is failed
+
+- name: Get current OS info
+  set_fact:
+    current_os_id: "{{ ansible_distribution | lower }}"
+    current_os_version: "{{ ansible_distribution_version }}"
+    current_os_major: "{{ ansible_distribution_major_version }}"
+    current_os_codename: "{{ ansible_distribution_release | lower }}"
+
+- name: Lookup OS support status
+  set_fact:
+    os_info: "{{ os_support_matrix[current_os_id][current_os_version] | default({}) }}"
+  when: 
+    - os_support_matrix is defined
+    - os_support_matrix[current_os_id] is defined
+
+- name: Check OS support status
+  block:
+    - name: Display deprecation warning if OS is deprecated
+      debug:
+        msg: |
+          ⚠️  WARNING: DEPRECATED OS DETECTED
+          ════════════════════════════════════════════════════════════════
+          OS: {{ current_os_id | capitalize }} {{ current_os_version }} ({{ current_os_codename }})
+          Status: DEPRECATED
+          
+          {{ os_info.deprecation_warning | default('This OS version is deprecated and may not receive security updates.') }}
+          
+          Recommended action: Upgrade to a supported OS version.
+          ════════════════════════════════════════════════════════════════
+      when: 
+        - os_info.status | default('supported') == 'deprecated'
+
+    - name: Fail if OS is unsupported
+      fail:
+        msg: |
+          ❌ UNSUPPORTED OS DETECTED
+          ════════════════════════════════════════════════════════════════
+          OS: {{ current_os_id | capitalize }} {{ current_os_version }} ({{ current_os_codename }})
+          Status: UNSUPPORTED
+          
+          This OS version is not supported for database provisioning.
+          Please use one of the following supported versions:
+          - Ubuntu: 20.04 LTS, 22.04 LTS, 24.04 LTS
+          - Debian: 11 (Bullseye), 12 (Bookworm)
+          - RHEL/Rocky/Alma: 8, 9
+          ════════════════════════════════════════════════════════════════
+      when: 
+        - os_info.status | default('supported') == 'unsupported'
+
+    - name: Display limited support notice
+      debug:
+        msg: |
+          ℹ️  LIMITED SUPPORT OS DETECTED
+          ════════════════════════════════════════════════════════════════
+          OS: {{ current_os_id | capitalize }} {{ current_os_version }} ({{ current_os_codename }})
+          Status: LIMITED SUPPORT
+          
+          {{ os_info.notes | default('This OS has limited support. Native packages will be used.') }}
+          
+          Will use fallback codename: {{ os_info.fallback_codename | default(codename_fallback_map[current_os_codename] | default(current_os_codename)) }}
+          ════════════════════════════════════════════════════════════════
+      when: 
+        - os_info.status | default('supported') == 'limited'
+  when: os_info is defined and os_info | length > 0
+
+- name: Set resolved codename (with fallback if needed)
+  set_fact:
+    resolved_codename: "{{ os_info.fallback_codename | default(codename_fallback_map[current_os_codename] | default(current_os_codename)) }}"
+    pgdg_repo_supported: "{{ os_info.pgdg_supported | default(true) }}"
+    mariadb_repo_supported: "{{ os_info.mariadb_repo_supported | default(true) }}"
+
+- name: Display OS resolution summary
+  debug:
+    msg: |
+      ╔══════════════════════════════════════════════════════════════════╗
+      ║                     OS VERSION RESOLUTION                        ║
+      ╠══════════════════════════════════════════════════════════════════╣
+      ║ Detected OS:      {{ current_os_id | capitalize }} {{ current_os_version }}
+      ║ Codename:         {{ current_os_codename }}
+      ║ Resolved to:      {{ resolved_codename }}
+      ║ Status:           {{ os_info.status | default('supported') | upper }}
+      ║ PGDG Repo:        {{ 'Supported' if pgdg_repo_supported else 'Not supported (native packages)' }}
+      ║ MariaDB Repo:     {{ 'Supported' if mariadb_repo_supported else 'Not supported (native packages)' }}
+      ╚══════════════════════════════════════════════════════════════════╝

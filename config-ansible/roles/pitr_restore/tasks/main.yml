@@ -1,0 +1,11 @@
+---
+# PITR restore: PostgreSQL WAL recovery or MySQL binlog apply.
+# Set pitr_engine: postgresql | mysql
+
+- name: Include PostgreSQL PITR restore
+  include_tasks: postgresql.yml
+  when: (pitr_engine | default('postgresql') | lower) in ['postgresql', 'postgres', 'pgsql', 'timescaledb', 'pgedge']
+
+- name: Include MySQL binlog PITR restore
+  include_tasks: mysql_binlog.yml
+  when: (pitr_engine | default('postgresql') | lower) in ['mysql', 'mariadb', 'percona', 'galera']

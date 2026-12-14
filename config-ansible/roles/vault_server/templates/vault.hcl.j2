@@ -1,0 +1,35 @@
+ui = {{ vault_ui_enabled | lower }}
+
+{% if vault_storage_backend == "file" %}
+storage "file" {
+  path = "{{ vault_data_directory }}"
+}
+{% elif vault_storage_backend == "consul" %}
+storage "consul" {
+  address = "127.0.0.1:8500"
+  path    = "vault/"
+}
+{% endif %}
+
+listener "tcp" {
+  address     = "{{ vault_listen_address }}:{{ vault_port }}"
+  tls_disable = {{ vault_tls_disable | lower }}
+{% if not vault_tls_disable %}
+  tls_cert_file = "{{ vault_tls_cert_file }}"
+  tls_key_file  = "{{ vault_tls_key_file }}"
+{% endif %}
+}
+
+api_addr = "{{ vault_api_addr }}"
+cluster_addr = "{{ vault_api_addr }}"
+
+{% if vault_dev_mode %}
+disable_mlock = true
+{% else %}
+disable_mlock = false
+{% endif %}
+
+log_level = "INFO"
+log_file = "{{ vault_log_directory }}/vault.log"
+log_rotate_duration = "24h"
+log_rotate_max_files = 30

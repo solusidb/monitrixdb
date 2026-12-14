@@ -1,0 +1,54 @@
+---
+- name: Wait Patroni REST healthy
+  uri:
+    url: "http://{{ ansible_default_ipv4.address }}:8008/health"
+    method: GET
+  register: _health
+  retries: 30
+  delay: 5
+  until: _health.status == 200
+
+- name: Check replication lag (if replica)
+  when: not (is_primary | default(false))
+  uri:
+    url: "http://{{ ansible_default_ipv4.address }}:8008/replica"
+    method: GET
+    status_code: 200,204
+  register: _replica
+  failed_when: false
+
+- name: Fail if replication lag too high
+  when: _replica.json.lag is defined and _replica.json.lag | int > (max_replication_lag | default(10))
+  fail:
+    msg: "Replication lag too high: {{ _replica.json.lag }}s"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

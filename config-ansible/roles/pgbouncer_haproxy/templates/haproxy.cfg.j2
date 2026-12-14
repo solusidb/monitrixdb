@@ -1,0 +1,93 @@
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    timeout connect 5000ms
+    timeout client 50000ms
+    timeout server 50000ms
+    option log-health-checks
+
+# ============================================================
+# Architecture: HAProxy → PgBouncer → PostgreSQL
+# ============================================================
+# 
+# Connection Flow:
+#   Application → HAProxy:5432 → PgBouncer:6432 → PostgreSQL:5432
+#
+# Benefits:
+#   ✅ Single entry point for applications
+#   ✅ Connection pooling via PgBouncer
+#   ✅ High availability via HAProxy
+#   ✅ Health checking and auto-failover
+#
+# ============================================================
+
+# Primary Frontend (Read/Write)
+# Applications connect here for all database operations
+frontend pg_frontend
+    bind *:{{ haproxy_port | default(5432) }}
+    default_backend pgbouncer_backend
+
+# PgBouncer Backend
+# HAProxy routes to local PgBouncer for connection pooling
+backend pgbouncer_backend
+    option tcp-check
+    balance roundrobin
+    # Local PgBouncer (same server as HAProxy)
+    server pgbouncer_local 127.0.0.1:{{ pgbouncer_port | default(6432) }} check inter 3s fall 3 rise 2
+
+# Read-Only Frontend (Optional)
+# For applications that want to explicitly connect to read replicas
+frontend pg_readonly_frontend
+    bind *:{{ haproxy_readonly_port | default(5433) }}
+    default_backend pgbouncer_readonly_backend
+
+# Read-Only Backend
+# Also routes through PgBouncer for pooling
+backend pgbouncer_readonly_backend
+    option tcp-check
+    balance roundrobin
+    server pgbouncer_local 127.0.0.1:{{ pgbouncer_port | default(6432) }} check inter 3s fall 3 rise 2
+
+# Direct PostgreSQL Access (Bypass PgBouncer)
+# For administrative tasks that need direct connection
+frontend pg_direct_frontend
+    bind *:{{ haproxy_direct_port | default(5434) }}
+    default_backend pg_direct_backend
+
+backend pg_direct_backend
+    option tcp-check
+    option httpchk GET /primary
+    http-check expect status 200
+    balance first
+    default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+{% set all_backends = (primary_nodes | default([])) + (replica_nodes | default([])) %}
+{% for backend in all_backends %}
+    server pg{{ loop.index }} {{ backend }}:{{ postgresql_port | default(5432) }} check port {{ patroni_rest_port | default(8008) }}
+{% endfor %}
+{% if all_backends | length == 0 %}
+    # No backends configured
+    server placeholder 127.0.0.1:5432 check disabled
+{% endif %}
+
+# HAProxy Stats Dashboard
+# Access at http://<haproxy-ip>:8404/stats
+listen stats
+    mode http
+    bind *:8404
+    stats enable
+    stats uri /stats
+    stats refresh 10s
+    stats admin if TRUE
+    stats show-legends

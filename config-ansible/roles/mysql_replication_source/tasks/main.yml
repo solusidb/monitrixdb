@@ -1,0 +1,63 @@
+---
+# Prepare an already-running MySQL primary so a new replica can connect.
+# Does not reinstall packages or wipe the data directory.
+
+- name: Check whether binary logging is enabled
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    mysql -N -u root -e "SELECT @@global.log_bin"
+  register: mysql_log_bin_status
+  changed_when: false
+  no_log: true
+
+- name: Choose a drop-in directory for replication settings
+  become: yes
+  shell: |
+    if [ -d /etc/mysql/mysql.conf.d ]; then echo /etc/mysql/mysql.conf.d
+    elif [ -d /etc/mysql/mariadb.conf.d ]; then echo /etc/mysql/mariadb.conf.d
+    elif [ -d /etc/mysql/conf.d ]; then echo /etc/mysql/conf.d
+    elif [ -d /etc/my.cnf.d ]; then echo /etc/my.cnf.d
+    else echo /etc/mysql/conf.d
+    fi
+  register: mysql_conf_dropin_dir
+  changed_when: false
+
+- name: Ensure the drop-in directory exists
+  become: yes
+  file:
+    path: "{{ mysql_conf_dropin_dir.stdout }}"
+    state: directory
+    mode: "0755"
+
+- name: Enable binary logging when the primary was installed without it
+  become: yes
+  copy:
+    dest: "{{ mysql_conf_dropin_dir.stdout }}/zz-dbone-replication.cnf"
+    mode: "0644"
+    content: |
+      [mysqld]
+      server-id = 1
+      log_bin = /var/log/mysql/mysql-bin
+      {% if mysql_vendor | default('mysql') != 'mariadb' %}
+      gtid_mode = ON
+      enforce_gtid_consistency = ON
+      {% endif %}
+  when: (mysql_log_bin_status.stdout | default('0') | trim) != '1'
+  notify: Restart MySQL for replication
+
+- name: Apply binary logging before creating the replication user
+  meta: flush_handlers
+  when: (mysql_log_bin_status.stdout | default('0') | trim) != '1'
+
+- name: Ensure the replication user can connect from the new replica
+  become: yes
+  shell: |
+    export MYSQL_PWD='{{ mysql_root_password }}'
+    {% if (mysql_vendor | default('mysql')) == 'mariadb' %}
+    mysql -u root -e "CREATE USER IF NOT EXISTS '{{ mysql_replication_user }}'@'%' IDENTIFIED BY '{{ mysql_replication_password }}'; ALTER USER '{{ mysql_replication_user }}'@'%' IDENTIFIED BY '{{ mysql_replication_password }}'; GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_replication_user }}'@'%'; FLUSH PRIVILEGES;"
+    {% else %}
+    mysql -u root -e "CREATE USER IF NOT EXISTS '{{ mysql_replication_user }}'@'%' IDENTIFIED WITH mysql_native_password BY '{{ mysql_replication_password }}'; ALTER USER '{{ mysql_replication_user }}'@'%' IDENTIFIED WITH mysql_native_password BY '{{ mysql_replication_password }}'; GRANT REPLICATION SLAVE ON *.* TO '{{ mysql_replication_user }}'@'%'; FLUSH PRIVILEGES;"
+    {% endif %}
+  no_log: true
+  changed_when: true

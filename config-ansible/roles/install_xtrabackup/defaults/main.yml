@@ -1,0 +1,9 @@
+---
+# Defaults for install_xtrabackup role
+
+# XtraBackup version to install
+xtrabackup_version: "8.0"
+
+# Whether to install XtraBackup
+install_xtrabackup: true
+

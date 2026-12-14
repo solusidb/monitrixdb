@@ -1,0 +1,116 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s  # Must be less than scrape_interval
+  evaluation_interval: 30s
+
+scrape_configs:
+  # Self-monitoring: Prometheus scraping itself (always one target so Targets page is not empty)
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          instance: "localhost:9090"
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    metrics_path: /metrics
+
+  - job_name: node_exporter
+    scrape_interval: 45s   # must be > scrape_timeout
+    scrape_timeout: 30s     # node_exporter /metrics can be large (systemd etc); 10s often causes "error encoding and sending" / broken pipe
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_node_exporter_targets.yml"
+        refresh_interval: 30s
+    metrics_path: /metrics
+
+  - job_name: postgres_exporter
+    scrape_timeout: 10s  # Per-job timeout override
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_postgres_targets.yml"
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  - job_name: mysqld_exporter
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files: ["/tmp/prometheus_sd/cluster_*_mysql_targets.yml"]
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  - job_name: redis_exporter
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files: ["/tmp/prometheus_sd/cluster_*_redis_targets.yml"]
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  - job_name: clickhouse_exporter
+    scrape_interval: 30s
+    scrape_timeout: 25s   # Cloud/cross-network latency; 10s often causes "context deadline exceeded"
+    file_sd_configs:
+      - files: ["/tmp/prometheus_sd/cluster_*_clickhouse_targets.yml"]
+        refresh_interval: 30s
+    metrics_path: /metrics
+
+  - job_name: haproxy_exporter
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_haproxy_targets.yml"
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  - job_name: mongodb_exporter
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_mongodb_targets.yml"
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  - job_name: pgbouncer_exporter
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_pgbouncer_targets.yml"
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  # etcd (Patroni DCS) — native Prometheus metrics on client port
+  - job_name: etcd
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_etcd_targets.yml"
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  # ProxySQL admin REST API Prometheus metrics (admin-restapi_port, default 6070)
+  - job_name: proxysql
+    scrape_timeout: 10s
+    file_sd_configs:
+      - files:
+          - "/tmp/prometheus_sd/cluster_*_proxysql_targets.yml"
+        refresh_interval: 30s
+    scrape_interval: 15s
+    metrics_path: /metrics
+
+  # NOTE: Patroni job is disabled because Patroni REST API doesn't expose Prometheus metrics format
+  # Patroni health is monitored directly via REST API from the backend (not via Prometheus)
+
+rule_files:
+  - "alerts.yml"
+  - "recording_rules.yml"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]

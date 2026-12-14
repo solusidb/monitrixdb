@@ -1,0 +1,57 @@
+# Replace the 1G/"auto" default with a size from free RAM on this node.
+# Extra-vars (-e mysql_innodb_buffer_pool_size=1G) beat set_fact for the same name,
+# so templates use mysql_innodb_buffer_pool_size_effective.
+
+- name: Read node memory for InnoDB buffer pool
+  become: yes
+  shell: |
+    python3 - <<'PY'
+    import pathlib
+    total_kb = avail_kb = 0
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "MemTotal:":
+            total_kb = int(parts[1])
+        elif parts[0] == "MemAvailable:":
+            avail_kb = int(parts[1])
+    total_gb = total_kb / 1024 / 1024
+    avail_gb = avail_kb / 1024 / 1024
+    safe = min(total_gb * 0.70, avail_gb * 0.80)
+    if avail_gb - 0.5 < safe:
+        safe = max(0.128, avail_gb - 0.5)
+    if total_gb < 4 or avail_gb < 1:
+        pool_gb = min(1.0, max(0.128, safe * 0.25))
+    else:
+        pool_gb = min(8.0, max(0.5, safe * 0.50))
+    cap = max(0.128, avail_gb - 0.5)
+    if pool_gb > cap:
+        pool_gb = cap
+    chunks = max(1, int(pool_gb / (128 / 1024)))
+    pool_mb = chunks * 128
+    print(f"{pool_mb // 1024}G" if pool_mb % 1024 == 0 else f"{pool_mb}M")
+    PY
+  args:
+    executable: /bin/bash
+  register: mysql_buffer_pool_calc
+  changed_when: false
+  failed_when: false
+  when: (mysql_innodb_buffer_pool_size | default('1G') | string) in ['1G', 'auto']
+
+- name: Apply RAM-based InnoDB buffer pool
+  ansible.builtin.set_fact:
+    mysql_innodb_buffer_pool_size_effective: "{{ mysql_buffer_pool_calc.stdout | trim }}"
+  when:
+    - (mysql_innodb_buffer_pool_size | default('1G') | string) in ['1G', 'auto']
+    - mysql_buffer_pool_calc.stdout | default('') | trim | length > 0
+
+- name: Keep explicit InnoDB buffer pool
+  ansible.builtin.set_fact:
+    mysql_innodb_buffer_pool_size_effective: "{{ mysql_innodb_buffer_pool_size }}"
+  when: (mysql_innodb_buffer_pool_size | default('1G') | string) not in ['1G', 'auto']
+
+- name: Fallback InnoDB buffer pool if sizing unavailable
+  ansible.builtin.set_fact:
+    mysql_innodb_buffer_pool_size_effective: "256M"
+  when: mysql_innodb_buffer_pool_size_effective is not defined

@@ -1,0 +1,196 @@
+---
+# FASE 3: BOOTSTRAP FIRST NODE
+# This phase bootstraps the first node only
+
+- name: "[FASE 3 - Step 9] Ensure MySQL is stopped before bootstrap"
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: stopped
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 9] Ensure galera.cnf uses empty gcomm for bootstrap"
+  become: yes
+  lineinfile:
+    path: "{{ galera_config_file }}"
+    regexp: '^wsrep_cluster_address='
+    line: 'wsrep_cluster_address="gcomm://"'
+    state: present
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+# Re-bootstrap: grastate.dat may have safe_to_bootstrap: 0 from previous run; set to 1 so this node can start as bootstrap (avoids manual edit)
+- name: "[FASE 3 - Step 9] Stat grastate.dat for re-bootstrap"
+  become: yes
+  stat:
+    path: "{{ mysql_data_directory | default('/var/lib/mysql') }}/grastate.dat"
+  register: grastate_stat
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 9] Set safe_to_bootstrap to 1 on bootstrap node (for re-bootstrap)"
+  become: yes
+  replace:
+    path: "{{ mysql_data_directory | default('/var/lib/mysql') }}/grastate.dat"
+    regexp: '^safe_to_bootstrap:\s*0\s*$'
+    replace: 'safe_to_bootstrap: 1'
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+    - grastate_stat.stat.exists | default(false)
+
+- name: "[FASE 3 - Step 9] Bootstrap cluster (first node only)"
+  block:
+    - name: Start {{ mysql_service_name }} for bootstrap
+      become: yes
+      systemd:
+        name: "{{ mysql_service_name }}"
+        state: started
+        enabled: yes
+        daemon_reload: yes
+      register: bootstrap_start
+  rescue:
+    - name: Capture mariadb service failure log
+      become: yes
+      command: journalctl -u "{{ mysql_service_name }}.service" --no-pager -n 80
+      register: mariadb_journal
+      changed_when: false
+      ignore_errors: true
+
+    - name: Fail with journal output so you can see why MariaDB did not start
+      fail:
+        msg: |
+          MariaDB failed to start on bootstrap node. Journal excerpt:
+          {{ mariadb_journal.stdout_lines | default(['(could not capture)']) | join('\n') }}
+          ---
+          On {{ inventory_hostname }} run: journalctl -xeu {{ mysql_service_name }}.service
+          Common causes: config error in /etc/mysql (check 99-galera-bind-address.cnf and galera.cnf), port 3306 in use, data dir permission, or grastate.dat safe_to_bootstrap (if re-bootstrapping).
+      when:
+        - mysql_galera_cluster | default(false) | bool
+        - is_galera_bootstrap_node | default(false) | bool
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+# Use 127.0.0.1 so we only check "MySQL listening on this host" (avoids unreachable primary IP from self on some clouds)
+- name: "[FASE 3 - Step 9] Wait for bootstrap node to be ready"
+  wait_for:
+    host: "127.0.0.1"
+    port: "{{ mysql_port | default(3306) }}"
+    delay: 5
+    timeout: "{{ galera_bootstrap_listen_timeout | default(180) }}"
+    state: started
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 9] Wait additional time for cluster to stabilize"
+  pause:
+    seconds: 10
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 10] Set root password (mysql_native_password so password login works on all nodes)"
+  become: yes
+  shell: "{{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -e \"ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password }}'; FLUSH PRIVILEGES;\""
+  register: set_root_pass
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 10] Create SST user"
+  become: yes
+  shell: "{{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e \"CREATE USER IF NOT EXISTS '{{ mysql_sst_user }}'@'localhost' IDENTIFIED BY '{{ mysql_sst_password }}'; GRANT RELOAD, LOCK TABLES, PROCESS, REPLICATION CLIENT ON *.* TO '{{ mysql_sst_user }}'@'localhost'; FLUSH PRIVILEGES;\""
+  register: create_sst_user
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 10] Create clustercheck user"
+  become: yes
+  shell: "{{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e \"CREATE USER IF NOT EXISTS '{{ mysql_clustercheck_user }}'@'localhost' IDENTIFIED BY '{{ mysql_clustercheck_password }}'; GRANT PROCESS ON *.* TO '{{ mysql_clustercheck_user }}'@'localhost'; FLUSH PRIVILEGES;\""
+  register: create_clustercheck_user
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 10] Remove anonymous users"
+  become: yes
+  shell: "{{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e \"DELETE FROM mysql.user WHERE User=''; FLUSH PRIVILEGES;\""
+  register: remove_anon_users
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 10] Remove test database"
+  become: yes
+  shell: "{{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e \"DROP DATABASE IF EXISTS test; DELETE FROM mysql.db WHERE Db='test' OR Db='test\\\\_%'; FLUSH PRIVILEGES;\""
+  register: remove_test_db
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 11] Verify bootstrap cluster status"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -p'{{ mysql_root_password }}' -e "SHOW STATUS LIKE 'wsrep%';" | grep -E 'wsrep_cluster_size|wsrep_cluster_status|wsrep_ready|wsrep_local_state_comment|wsrep_incoming_addresses'
+  register: bootstrap_status
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 11] Display bootstrap cluster status"
+  debug:
+    msg: "{{ bootstrap_status.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+    - bootstrap_status is defined
+
+- name: "[FASE 3 - Step 12] Restore full cluster address in galera.cnf"
+  become: yes
+  lineinfile:
+    path: "{{ galera_config_file }}"
+    regexp: '^wsrep_cluster_address='
+    line: 'wsrep_cluster_address="{{ wsrep_cluster_address }}"'
+    state: present
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 12] Verify configuration updated"
+  become: yes
+  shell: grep "wsrep_cluster_address" {{ galera_config_file }}
+  register: config_verify
+  changed_when: false
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 3 - Step 12] Display updated configuration"
+  debug:
+    msg: "{{ config_verify.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+    - config_verify is defined
+
+- name: "[FASE 3 - Complete] Bootstrap node ready"
+  debug:
+    msg: "Bootstrap phase complete on {{ inventory_hostname }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool

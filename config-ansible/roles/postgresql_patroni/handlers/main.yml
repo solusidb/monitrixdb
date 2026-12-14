@@ -1,0 +1,39 @@
+---
+- name: restart patroni
+  become: yes
+  systemd:
+    name: patroni
+    state: restarted
+    daemon_reload: yes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,131 @@
+---
+# Create monitoring and management users (passwords from provision; stored in Vault + cluster labels)
+# Use mysql_native_password hash in SQL to avoid special chars (e.g. !) in plain password breaking the client
+# See docs/MYSQL_MONITORING_VAULT_AND_API.md for flow: provision -> Ansible creates user -> control-plane stores to Vault (clusters/{id}/mysql/passwords) and labels; API retrieves by key (mysql_monitoring_password, mysql_management_password, mysql_advisor_password)
+
+- name: "[MONITORING] Set backend server IPs list for monitoring/management grants"
+  set_fact:
+    mysql_backend_server_ips_list: >-
+      {{ (mysql_backend_server_ips | default([]) | length > 0)
+         | ternary(mysql_backend_server_ips | default([]),
+                   ([mysql_monitoring_backend_ip] if (mysql_monitoring_backend_ip is defined and mysql_monitoring_backend_ip | default('') | string | length > 0) else [])) }}
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[MONITORING] Compute mysql_native_password hash for monitoring (no plain password in SQL file)"
+  shell: 'python3 -c "import hashlib, os; p=os.environ.get(\"MON_PASS\",\"\").encode(\"utf-8\"); h=hashlib.sha1(p).digest(); print(\"*\"+hashlib.sha1(h).hexdigest().upper())"'
+  environment:
+    MON_PASS: "{{ mysql_monitoring_password }}"
+  register: mysql_monitoring_hash_out
+  no_log: true
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_monitoring_password is defined
+
+- name: "[MONITORING] Set monitoring password hash fact"
+  set_fact:
+    mysql_monitoring_password_hash: "{{ mysql_monitoring_hash_out.stdout | trim }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_monitoring_hash_out is defined
+    - mysql_monitoring_hash_out.stdout is defined
+
+- name: "[MONITORING] Compute mysql_native_password hash for management (no plain password in SQL file)"
+  shell: 'python3 -c "import hashlib, os; p=os.environ.get(\"MGT_PASS\",\"\").encode(\"utf-8\"); h=hashlib.sha1(p).digest(); print(\"*\"+hashlib.sha1(h).hexdigest().upper())"'
+  environment:
+    MGT_PASS: "{{ mysql_management_password }}"
+  register: mysql_management_hash_out
+  no_log: true
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_management_password is defined
+
+- name: "[MONITORING] Set management password hash fact"
+  set_fact:
+    mysql_management_password_hash: "{{ mysql_management_hash_out.stdout | trim }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_management_hash_out is defined
+    - mysql_management_hash_out.stdout is defined
+
+- name: "[MONITORING] Deploy monitoring/management grants SQL (temp file, hashes only)"
+  become: yes
+  template:
+    src: mysql_monitoring_management_grants.sql.j2
+    dest: /tmp/mysql_monitoring_management_grants.sql
+    mode: "0600"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_monitoring_password_hash is defined
+    - mysql_management_password_hash is defined
+
+# Run on bootstrap node only. Prefer socket first (root often uses auth_socket on Debian); fallback to TCP with root password.
+# Galera replicates user changes to all nodes (one node creates monitoring/management users).
+- block:
+    # Try socket first (works when root uses auth_socket, e.g. Debian/Ubuntu)
+    - name: "[MONITORING] Apply monitoring/management users as root via Unix socket (bootstrap)"
+      become: yes
+      shell: |
+        {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} < /tmp/mysql_monitoring_management_grants.sql 2>/tmp/mysql_monitoring_apply_stderr.txt; RC=$?; exit $RC
+      no_log: true
+      register: mysql_monitoring_management_apply
+      failed_when: false
+
+    - name: "[MONITORING] Read stderr (before retry overwrites)"
+      become: yes
+      command: cat /tmp/mysql_monitoring_apply_stderr.txt
+      register: mysql_monitoring_apply_stderr
+      changed_when: false
+      failed_when: false
+      when: mysql_monitoring_management_apply.rc | default(0) != 0
+
+    # Fallback: TCP with root password (when socket fails or root uses mysql_native_password)
+    - name: "[MONITORING] Retry apply as root via TCP (password) when socket attempt failed"
+      become: yes
+      shell: |
+        {{ mysql_client_cmd }} {{ mysql_client_no_defaults }} {{ mysql_client_defaults_file }} -u root -h 127.0.0.1 -P {{ mysql_port | default(3306) }} < /tmp/mysql_monitoring_management_grants.sql 2>>/tmp/mysql_monitoring_apply_stderr.txt; RC=$?; exit $RC
+      environment:
+        MYSQL_PWD: "{{ mysql_root_password }}"
+      no_log: true
+      register: mysql_monitoring_management_retry
+      when: mysql_monitoring_management_apply.rc | default(1) != 0
+
+    - name: "[MONITORING] Read stderr after retry"
+      become: yes
+      command: cat /tmp/mysql_monitoring_apply_stderr.txt
+      register: mysql_monitoring_apply_stderr
+      changed_when: false
+      failed_when: false
+      when: mysql_monitoring_management_retry is defined and (mysql_monitoring_management_retry.rc | default(1)) != 0
+
+    - name: "[MONITORING] Fail play if both socket and TCP apply failed"
+      fail:
+        msg: "Monitoring/management user creation failed ({{ mysql_vendor }}). Run on bootstrap: cat /tmp/mysql_monitoring_apply_stderr.txt. stderr: {{ (mysql_monitoring_apply_stderr.stdout | default('(none)'))[:500] }}"
+      when:
+        - mysql_monitoring_management_apply.rc | default(1) != 0
+        - mysql_monitoring_management_retry is not defined or (mysql_monitoring_management_retry.rc | default(1)) != 0
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+    - mysql_monitoring_password_hash is defined
+    - mysql_management_password_hash is defined
+
+- name: "[MONITORING] Remove temp grants and stderr files"
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /tmp/mysql_monitoring_management_grants.sql
+    - /tmp/mysql_monitoring_apply_stderr.txt
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[MONITORING] Summary"
+  debug:
+    msg: |
+      Monitoring/management users created (on one node; Galera replicates to all).
+      Backend IPs: {{ mysql_backend_server_ips_list | default([]) | join(', ') or '(none; wildcard % only)' }}
+      Passwords stored in Vault and cluster labels by control-plane.
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - mysql_monitoring_password_hash is defined
+    - mysql_management_password_hash is defined

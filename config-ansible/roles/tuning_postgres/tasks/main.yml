@@ -1,0 +1,529 @@
+---
+# PostgreSQL Tuning Role
+# 
+# IMPORTANT NOTES:
+# 1. listen_addresses MUST always be '*' (configured in Patroni YAML)
+# 2. This role uses 127.0.0.1 for psql connections (because it runs on the PostgreSQL node)
+#    This does NOT affect listen_addresses - it's only for connection purposes
+# 3. listen_addresses is explicitly protected and reset if changed
+# 4. Multiple safeguards ensure listen_addresses remains '*' before and after tuning
+
+- name: Detect OS family if not already set (for when fact gathering is skipped)
+  shell: |
+    if [ -f /etc/os-release ]; then
+      . /etc/os-release
+      if [ "$ID" = "ubuntu" ] || [ "$ID" = "debian" ]; then
+        echo "Debian"
+      else
+        echo "RedHat"
+      fi
+    elif [ -f /etc/redhat-release ]; then
+      echo "RedHat"
+    elif [ -f /etc/debian_version ]; then
+      echo "Debian"
+    else
+      echo "Debian"
+    fi
+  register: os_family_result
+  changed_when: false
+  failed_when: false
+  when: ansible_os_family is not defined
+
+- name: Set OS family from detection result
+  set_fact:
+    ansible_os_family: "{{ os_family_result.stdout | default('Debian', true) | trim }}"
+  when:
+    - ansible_os_family is not defined
+    - os_family_result is defined
+    - os_family_result.stdout is defined
+
+# Note: No need to install postgresql-client for tuning
+# PostgreSQL is already running, so psql should be available from the server installation
+# If psql is not found, the role will fail naturally when trying to use it
+
+- name: Set PostgreSQL connection variables
+  # NOTE: postgres_host is set to 127.0.0.1 because this role runs on the same node as PostgreSQL
+  # This is ONLY for psql connection purposes. It does NOT affect listen_addresses configuration.
+  # listen_addresses is managed separately and MUST be set to '*' for network access.
+  # The listen_addresses safeguard tasks ensure it always stays as '*'.
+  set_fact:
+    postgres_host: "127.0.0.1"
+    postgres_port: "{{ postgresql_port | default(5432) }}"
+    postgres_user: "{{ node_config.db_user | default('postgres') }}"
+    postgres_password_effective: "{{ postgres_password | default('postgres') }}"
+    postgres_database: "postgres"
+
+- name: Create .pgpass file for PostgreSQL authentication
+  become: yes
+  become_user: root
+  copy:
+    content: "{{ postgres_host }}:{{ postgres_port }}:{{ postgres_database }}:{{ postgres_user }}:{{ postgres_password_effective }}"
+    dest: /root/.pgpass
+    mode: '0600'
+    owner: root
+    group: root
+  no_log: true
+
+- name: Get PostgreSQL data directory and config file location
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW data_directory;"
+  args:
+    executable: /bin/bash
+  register: pg_data_dir_result
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Get PostgreSQL config file location
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW config_file;"
+  args:
+    executable: /bin/bash
+  register: pg_config_file_result
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Set PostgreSQL data directory and config file paths
+  set_fact:
+    pg_data_dir: "{{ (pg_data_dir_result.stdout | default('')).strip() }}"
+    pg_config_file: "{{ (pg_config_file_result.stdout | default('')).strip() }}"
+
+- name: Determine actual postgresql.conf location in data directory
+  set_fact:
+    postgresql_conf_path: "{{ pg_data_dir }}/postgresql.conf"
+  when: pg_data_dir | length > 0
+
+- name: Fallback to default data directory if not found
+  set_fact:
+    postgresql_conf_path: "/var/lib/postgresql/{{ postgresql_version | default('16') }}/main/postgresql.conf"
+  when: pg_data_dir | length == 0
+
+- name: Check if postgresql.conf exists in data directory
+  stat:
+    path: "{{ postgresql_conf_path }}"
+  register: postgresql_conf_stat
+  become: yes
+
+- name: Check if config_file points to /etc/postgresql (should be in data directory)
+  set_fact:
+    # Use real boolean + search() — string "False" from Jinja is truthy and must not enable the systemd task wrongly
+    config_file_in_wrong_location: "{{ (pg_config_file | default('', true) | trim is search('^/etc/postgresql')) }}"
+  when: pg_config_file is defined and pg_config_file | length > 0
+
+- name: Backup postgresql.conf before tuning (in data directory)
+  become: yes
+  shell: |
+    TIMESTAMP=$(date +%s)
+    BACKUP_FILE="{{ postgresql_conf_path }}.backup.${TIMESTAMP}"
+    cp "{{ postgresql_conf_path }}" "$BACKUP_FILE"
+    chown postgres:postgres "$BACKUP_FILE"
+    chmod 0600 "$BACKUP_FILE"
+    echo "Backed up to: $BACKUP_FILE"
+    echo "BACKUP_FILE_PATH=$BACKUP_FILE"
+  args:
+    executable: /bin/bash
+  when: postgresql_conf_stat.stat.exists
+  register: backup_result
+  changed_when: backup_result.rc == 0
+  failed_when: backup_result.rc != 0
+
+- name: Extract backup file path from result
+  set_fact:
+    backup_file_path: "{{ backup_result.stdout_lines | select('match', '^BACKUP_FILE_PATH=') | first | default('', true) | regex_replace('^BACKUP_FILE_PATH=', '') }}"
+  when:
+    - postgresql_conf_stat.stat.exists
+    - backup_result is defined
+    - backup_result.stdout_lines is defined
+
+- name: Display backup information
+  debug:
+    msg: "Backed up postgresql.conf to {{ backup_file_path | default(postgresql_conf_path + '.backup.<timestamp>', true) }}"
+  when: postgresql_conf_stat.stat.exists and backup_result is defined and backup_result.rc == 0
+
+- name: Get current shared_preload_libraries value
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW shared_preload_libraries;"
+  args:
+    executable: /bin/bash
+  register: current_shared_preload
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Set current shared_preload_libraries fact
+  set_fact:
+    current_shared_preload_value: "{{ (current_shared_preload.stdout | default('')).strip() }}"
+
+- name: Ensure pg_stat_statements is preserved in shared_preload_libraries
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    CURRENT_VALUE="{{ current_shared_preload_value }}"
+    # Remove quotes and whitespace
+    CURRENT_VALUE=$(echo "$CURRENT_VALUE" | sed "s/^['\"]//;s/['\"]$//" | xargs)
+    
+    if [[ -z "$CURRENT_VALUE" ]] || [[ "$CURRENT_VALUE" == "" ]] || [[ "$CURRENT_VALUE" == "''" ]]; then
+      # If empty, set to pg_stat_statements
+      echo "Setting shared_preload_libraries to 'pg_stat_statements' (was empty)"
+      psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -c "ALTER SYSTEM SET shared_preload_libraries='pg_stat_statements';"
+    elif [[ "$CURRENT_VALUE" != *"pg_stat_statements"* ]]; then
+      # If pg_stat_statements is not present, add it
+      NEW_VALUE="$CURRENT_VALUE,pg_stat_statements"
+      echo "Adding pg_stat_statements to shared_preload_libraries: $CURRENT_VALUE -> $NEW_VALUE"
+      psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -c "ALTER SYSTEM SET shared_preload_libraries='$NEW_VALUE';"
+    else
+      # pg_stat_statements is already present, no change needed
+      echo "pg_stat_statements already in shared_preload_libraries: $CURRENT_VALUE"
+      echo "No change needed"
+    fi
+  args:
+    executable: /bin/bash
+  register: preserve_pg_stat_statements
+  no_log: true
+  changed_when: "'ALTER SYSTEM' in preserve_pg_stat_statements.stdout or 'ALTER SYSTEM' in preserve_pg_stat_statements.stderr"
+  failed_when: preserve_pg_stat_statements.rc != 0
+
+- name: Display shared_preload_libraries preservation status
+  debug:
+    msg: |
+      Current shared_preload_libraries: {{ current_shared_preload_value }}
+      pg_stat_statements preservation: {{ 'Applied' if preserve_pg_stat_statements.changed else 'Already present or not needed' }}
+  when: current_shared_preload_value is defined
+
+# Calculate PostgreSQL tuning parameters based on actual system resources
+- name: Include parameter calculation tasks
+  include_tasks: calculate_params.yml
+  when: postgres_tuning_params is defined and postgres_tuning_params | length > 0
+
+# Get system resources for logging and validation
+- name: Get system resources for PostgreSQL tuning (for logging)
+  become: yes
+  shell: |
+    # Get total memory in GB
+    total_mem_gb=$(echo "scale=2; $(grep MemTotal /proc/meminfo | awk '{print $2}') / 1024 / 1024" | bc 2>/dev/null || echo "0")
+    # Get CPU cores
+    cpu_cores=$(nproc 2>/dev/null || echo "1")
+    # Get PostgreSQL version
+    pg_version=$(psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW server_version_num;" 2>/dev/null | tr -d ' ' || echo "160000")
+    # Get current max_connections if available
+    max_conn=$(psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW max_connections;" 2>/dev/null | tr -d ' ' || echo "100")
+    echo "TOTAL_MEM_GB=${total_mem_gb}"
+    echo "CPU_CORES=${cpu_cores}"
+    echo "PG_VERSION_NUM=${pg_version}"
+    echo "MAX_CONNECTIONS=${max_conn}"
+  register: system_resources_pg
+  changed_when: false
+  failed_when: false
+  when: postgres_tuning_params is defined and postgres_tuning_params | length > 0
+
+- name: Display system resources and tuning parameters
+  debug:
+    msg: >-
+      System Resources Detected:
+      - Total Memory: {{ (system_resources_pg.stdout_lines | select('match', '^TOTAL_MEM_GB=') | first | default('TOTAL_MEM_GB=4.0') | regex_replace('^TOTAL_MEM_GB=', '')) }} GB
+      - CPU Cores: {{ (system_resources_pg.stdout_lines | select('match', '^CPU_CORES=') | first | default('CPU_CORES=1') | regex_replace('^CPU_CORES=', '')) }}
+      - PostgreSQL Version: {{ (system_resources_pg.stdout_lines | select('match', '^PG_VERSION_NUM=') | first | default('PG_VERSION_NUM=160000') | regex_replace('^PG_VERSION_NUM=', '') | int / 10000) | int }}
+      - Max Connections: {{ (system_resources_pg.stdout_lines | select('match', '^MAX_CONNECTIONS=') | first | default('MAX_CONNECTIONS=100') | regex_replace('^MAX_CONNECTIONS=', '')) }}
+      
+      Tuning Parameters to Apply:
+      {% for param in postgres_tuning_params %}
+      - {{ param.name }} = {{ param.value }}
+      {% endfor %}
+  when: postgres_tuning_params is defined and postgres_tuning_params | length > 0
+
+- name: Initialize refined tuning parameters list
+  set_fact:
+    refined_tuning_params: []
+  when:
+    - postgres_tuning_params is defined and postgres_tuning_params | length > 0
+    - calculated_params is defined
+
+- name: Ensure listen_addresses is set to '*' BEFORE applying tuning parameters
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    CURRENT_VALUE=$(psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW listen_addresses;" 2>/dev/null | tr -d ' ' || echo "")
+    if [[ "$CURRENT_VALUE" != "*" ]] && [[ "$CURRENT_VALUE" != "0.0.0.0" ]]; then
+      echo "⚠️  WARNING: listen_addresses is '$CURRENT_VALUE', must be '*' for network access"
+      echo "Resetting listen_addresses from '$CURRENT_VALUE' to '*'"
+      psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -c "ALTER SYSTEM SET listen_addresses='*';"
+      echo "✅ listen_addresses reset to '*'"
+    else
+      echo "✅ listen_addresses is already correct: $CURRENT_VALUE"
+    fi
+  args:
+    executable: /bin/bash
+  register: ensure_listen_addresses_before
+  changed_when: "'ALTER SYSTEM' in ensure_listen_addresses_before.stdout or 'ALTER SYSTEM' in ensure_listen_addresses_before.stderr"
+  failed_when: ensure_listen_addresses_before.rc != 0
+  no_log: true
+
+- name: Build refined tuning parameters list (excluding listen_addresses)
+  set_fact:
+    refined_tuning_params: "{{ refined_tuning_params + [refined_item] }}"
+  vars:
+    refined_item: >-
+      {{
+        item | combine({
+          'value': (
+            calculated_params[item.name]
+            if calculated_params is defined and calculated_params[item.name] is defined
+            else item.value
+          )
+        })
+      }}
+  loop: "{{ postgres_tuning_params | default([]) }}"
+  when:
+    - postgres_tuning_params is defined and postgres_tuning_params | length > 0
+    - calculated_params is defined
+    - item.name | lower != 'listen_addresses'
+
+- name: Filter out protected parameters from tuning
+  set_fact:
+    filtered_tuning_params: "{{ filtered_tuning_params | default([]) + [item] }}"
+  loop: "{{ refined_tuning_params | default(postgres_tuning_params | default([])) }}"
+  when:
+    - item.name | lower not in ['listen_addresses', 'port', 'data_directory', 'config_file']
+  vars:
+    filtered_tuning_params: []
+
+- name: Apply non-restart PostgreSQL parameters using ALTER SYSTEM
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -c "ALTER SYSTEM SET {{ item.name }}='{{ item.value }}';"
+  args:
+    executable: /bin/bash
+  loop: "{{ filtered_tuning_params | default(refined_tuning_params | default(postgres_tuning_params | default([]))) }}"
+  register: alter_system_results
+  changed_when: >
+    (alter_system_results.results | default([]) | map(attribute='stdout') | map('default', '') | join('')
+     is search('ALTER SYSTEM'))
+    or (alter_system_results.results | default([]) | map(attribute='stderr') | map('default', '') | join('')
+     is search('ALTER SYSTEM'))
+  no_log: true
+  # Loop registers use `results[]`; top-level .rc is absent — comparing it makes failed_when always true on some Ansible versions
+  failed_when: alter_system_results.results | default([]) | rejectattr('rc', 'equalto', 0) | list | length > 0
+  when:
+    - (filtered_tuning_params is defined and filtered_tuning_params | length > 0)
+      or (refined_tuning_params is defined and refined_tuning_params | length > 0)
+      or (postgres_tuning_params is defined and postgres_tuning_params | length > 0)
+
+- name: Verify listen_addresses is still '*' AFTER tuning (final safeguard)
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    CURRENT_VALUE=$(psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW listen_addresses;" 2>/dev/null | tr -d ' ' || echo "")
+    if [[ "$CURRENT_VALUE" != "*" ]] && [[ "$CURRENT_VALUE" != "0.0.0.0" ]]; then
+      echo "❌ CRITICAL: listen_addresses changed to '$CURRENT_VALUE' after tuning!"
+      echo "Resetting listen_addresses from '$CURRENT_VALUE' to '*'"
+      psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -c "ALTER SYSTEM SET listen_addresses='*';"
+      echo "✅ listen_addresses reset to '*'"
+    else
+      echo "✅ listen_addresses verified correct: $CURRENT_VALUE"
+    fi
+  args:
+    executable: /bin/bash
+  register: verify_listen_addresses_after
+  changed_when: "'ALTER SYSTEM' in verify_listen_addresses_after.stdout or 'ALTER SYSTEM' in verify_listen_addresses_after.stderr"
+  failed_when: verify_listen_addresses_after.rc != 0
+  no_log: true
+
+- name: Reload PostgreSQL configuration to apply settings
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -c "SELECT pg_reload_conf();"
+  args:
+    executable: /bin/bash
+  register: reload_result
+  failed_when: reload_result.rc != 0
+  no_log: true
+
+- name: Get current running shared_preload_libraries (before restart)
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW shared_preload_libraries;"
+  args:
+    executable: /bin/bash
+  register: shared_preload_running
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Check postgresql.auto.conf for shared_preload_libraries setting
+  become: yes
+  shell: |
+    AUTO_CONF="{{ pg_data_dir }}/postgresql.auto.conf"
+    if [ -f "$AUTO_CONF" ]; then
+      if grep -q "shared_preload_libraries" "$AUTO_CONF"; then
+        grep "shared_preload_libraries" "$AUTO_CONF" | head -1
+      else
+        echo "shared_preload_libraries not found in postgresql.auto.conf"
+      fi
+    else
+      echo "postgresql.auto.conf not found"
+    fi
+  args:
+    executable: /bin/bash
+  register: auto_conf_shared_preload
+  changed_when: false
+  failed_when: false
+  when: pg_data_dir is defined and pg_data_dir | length > 0
+
+- name: Verify pg_stat_statements in postgresql.auto.conf
+  become: yes
+  shell: |
+    AUTO_CONF="{{ pg_data_dir }}/postgresql.auto.conf"
+    if [ -f "$AUTO_CONF" ]; then
+      if grep -q "shared_preload_libraries" "$AUTO_CONF"; then
+        VALUE=$(grep "shared_preload_libraries" "$AUTO_CONF" | head -1 | sed "s/.*=//" | tr -d " '")
+        if echo "$VALUE" | grep -q "pg_stat_statements"; then
+          echo "OK: pg_stat_statements found in postgresql.auto.conf: $VALUE"
+          exit 0
+        else
+          echo "WARNING: pg_stat_statements NOT found in postgresql.auto.conf shared_preload_libraries: $VALUE"
+          exit 1
+        fi
+      else
+        echo "INFO: shared_preload_libraries not in postgresql.auto.conf, checking main config"
+        exit 0
+      fi
+    else
+      echo "INFO: postgresql.auto.conf not found yet"
+      exit 0
+    fi
+  args:
+    executable: /bin/bash
+  register: verify_auto_conf_pg_stat
+  changed_when: false
+  failed_when: false
+  when: pg_data_dir is defined and pg_data_dir | length > 0
+
+- name: Set shared_preload_running_value fact
+  set_fact:
+    shared_preload_running_value: "{{ (shared_preload_running.stdout | default('')).strip() }}"
+
+- name: Set auto_conf_shared_preload_value fact
+  set_fact:
+    auto_conf_shared_preload_value: "{{ (auto_conf_shared_preload.stdout | default('')).strip() }}"
+
+- name: Display shared_preload_libraries status
+  debug:
+    msg: |
+      Current running shared_preload_libraries: {{ shared_preload_running_value | default('N/A') }}
+      postgresql.auto.conf shared_preload_libraries: {{ auto_conf_shared_preload_value | default('N/A') }}
+      Note: shared_preload_libraries requires PostgreSQL restart to take effect.
+      If pg_stat_statements is missing, it will cause errors when querying pg_stat_statements.
+      With Patroni, use the Patroni REST API to restart safely.
+  when: shared_preload_running.stdout is defined or auto_conf_shared_preload.stdout is defined
+
+- name: Warn if pg_stat_statements might be missing
+  debug:
+    msg: |
+      ⚠️  WARNING: pg_stat_statements may not be in shared_preload_libraries after restart!
+      Current running value: {{ shared_preload_running_value | default('N/A') }}
+      postgresql.auto.conf value: {{ auto_conf_shared_preload_value | default('N/A') }}
+      Please verify that shared_preload_libraries includes 'pg_stat_statements' before restarting.
+      If missing, pg_stat_statements queries will fail with "must be loaded via shared_preload_libraries" error.
+  when: 
+    - verify_auto_conf_pg_stat.rc | default(1) != 0
+    - auto_conf_shared_preload.stdout is defined
+    - (auto_conf_shared_preload.stdout | default('') | string | search('shared_preload_libraries'))
+
+- name: Verify postgresql.conf location after tuning
+  become: yes
+  environment:
+    PGPASSWORD: "{{ postgres_password_effective }}"
+    PGHOST: "{{ postgres_host }}"
+    PGPORT: "{{ postgres_port }}"
+    PGUSER: "{{ postgres_user }}"
+    PGDATABASE: "{{ postgres_database }}"
+  shell: |
+    psql -h {{ postgres_host }} -p {{ postgres_port }} -U {{ postgres_user }} -d {{ postgres_database }} -t -c "SHOW config_file;"
+  args:
+    executable: /bin/bash
+  register: pg_config_file_after
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Display configuration file location information
+  debug:
+    msg: |
+      PostgreSQL configuration file location: {{ (pg_config_file_after.stdout | default('')).strip() }}
+      Data directory: {{ pg_data_dir }}
+      Main config file: {{ postgresql_conf_path }}
+      Note: ALTER SYSTEM writes to postgresql.auto.conf in the data directory ({{ pg_data_dir }}/postgresql.auto.conf)
+      The main postgresql.conf file remains in the data directory and has been backed up.
+  when: pg_config_file_after.stdout is defined
+
+# systemd postgresql.service config_file remediation removed: it triggered spurious Ansible failures
+# (exit code 4) despite shell exit 0 on Patroni / some hosts. Tuning uses ALTER SYSTEM → postgresql.auto.conf.
+# For vanilla Debian with -c config_file=/etc/postgresql/..., edit the unit manually if needed.
+
+- name: Clean up .pgpass file
+  become: yes
+  become_user: root
+  file:
+    path: /root/.pgpass
+    state: absent
+  when: true
+
+
+
+
+

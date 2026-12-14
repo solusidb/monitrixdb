@@ -1,0 +1,136 @@
+---
+# PostgreSQL SSL/TLS (Patroni or standalone)
+
+- name: Create SSL directory
+  become: yes
+  file:
+    path: "{{ ssl_dir | default('/etc/postgresql/ssl') }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+
+- name: Copy server certificate
+  become: yes
+  copy:
+    content: "{{ ssl_cert_content }}"
+    dest: "{{ ssl_dir | default('/etc/postgresql/ssl') }}/server.crt"
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  when: ssl_cert_content is defined
+
+- name: Copy server private key
+  become: yes
+  copy:
+    content: "{{ ssl_key_content }}"
+    dest: "{{ ssl_dir | default('/etc/postgresql/ssl') }}/server.key"
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  when: ssl_key_content is defined
+
+- name: Copy CA certificate
+  become: yes
+  copy:
+    content: "{{ ssl_ca_content }}"
+    dest: "{{ ssl_dir | default('/etc/postgresql/ssl') }}/root.crt"
+    owner: postgres
+    group: postgres
+    mode: '0644'
+  when: ssl_ca_content is defined
+
+- name: Generate self-signed certificate if not provided
+  become: yes
+  become_user: postgres
+  shell: |
+    cd {{ ssl_dir | default('/etc/postgresql/ssl') }}
+    if [ ! -f server.key ]; then
+      openssl genrsa -out server.key 4096
+      chmod 600 server.key
+    fi
+    if [ ! -f server.crt ]; then
+      openssl req -new -x509 -days 365 -key server.key -out server.crt \
+        -subj "/CN={{ ansible_hostname }}/O=dbOne/C=ID"
+      chmod 600 server.crt
+    fi
+  when: ssl_cert_content is not defined
+
+- name: Configure PostgreSQL SSL parameters
+  become: yes
+  become_user: postgres
+  shell: |
+    SSL_DIR="{{ ssl_dir | default('/etc/postgresql/ssl') }}"
+    psql -c "ALTER SYSTEM SET ssl = 'on';"
+    psql -c "ALTER SYSTEM SET ssl_cert_file = '${SSL_DIR}/server.crt';"
+    psql -c "ALTER SYSTEM SET ssl_key_file = '${SSL_DIR}/server.key';"
+    {% if ssl_ca_content is defined or ssl_mode in ['verify-ca', 'verify-full'] %}
+    psql -c "ALTER SYSTEM SET ssl_ca_file = '${SSL_DIR}/root.crt';"
+    {% endif %}
+    {% if min_tls_version is defined %}
+    psql -c "ALTER SYSTEM SET ssl_min_protocol_version = '{{ min_tls_version }}';"
+    {% endif %}
+  register: ssl_config_result
+  changed_when: true
+
+- name: Configure pg_hba.conf for SSL connections (best-effort)
+  become: yes
+  lineinfile:
+    path: "{{ item }}"
+    regexp: '^hostssl'
+    line: "hostssl all all 0.0.0.0/0 scram-sha-256"
+    state: present
+  loop:
+    - /etc/postgresql/14/main/pg_hba.conf
+    - /etc/postgresql/15/main/pg_hba.conf
+    - /etc/postgresql/16/main/pg_hba.conf
+    - /etc/postgresql/17/main/pg_hba.conf
+  ignore_errors: yes
+
+- name: Check if Patroni is managing PostgreSQL
+  become: yes
+  stat:
+    path: /etc/patroni/patroni.yml
+  register: patroni_config
+
+- name: Reload PostgreSQL configuration
+  become: yes
+  become_user: postgres
+  shell: psql -c "SELECT pg_reload_conf();"
+  register: reload_result
+  changed_when: true
+  ignore_errors: yes
+
+- name: Restart Patroni if needed for SSL
+  become: yes
+  systemd:
+    name: patroni
+    state: restarted
+  when: patroni_config.stat.exists
+
+- name: Wait for PostgreSQL to be ready
+  become: yes
+  become_user: postgres
+  shell: |
+    for i in $(seq 1 30); do
+      if pg_isready -q; then
+        echo "PostgreSQL is ready"
+        exit 0
+      fi
+      sleep 2
+    done
+    echo "PostgreSQL did not become ready"
+    exit 1
+  register: pg_ready
+  changed_when: false
+
+- name: Verify SSL is enabled
+  become: yes
+  become_user: postgres
+  shell: psql -t -c "SHOW ssl;"
+  register: ssl_check
+  changed_when: false
+
+- name: Display SSL status
+  debug:
+    msg: "PostgreSQL SSL is: {{ ssl_check.stdout | trim }}"

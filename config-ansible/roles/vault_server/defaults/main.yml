@@ -1,0 +1,18 @@
+---
+# Vault server defaults
+vault_version: "1.16.0"
+vault_port: 8200
+vault_listen_address: "0.0.0.0"
+vault_system_user: vault
+vault_system_group: vault
+vault_data_directory: "/opt/vault/data"
+vault_config_directory: "/etc/vault.d"
+vault_log_directory: "/var/log/vault"
+vault_skip_installation: false
+vault_dev_mode: false
+vault_storage_backend: "file"  # file, consul, etcd, etc
+vault_tls_disable: true
+vault_tls_cert_file: ""
+vault_tls_key_file: ""
+vault_ui_enabled: true
+vault_api_addr: "http://{{ ansible_default_ipv4.address | default('127.0.0.1') }}:{{ vault_port }}"

@@ -1,0 +1,603 @@
+---
+# =====================================================
+# FASE 1: INSTALLATION (Parallel - All Nodes)
+# Supports: Percona PXC (Galera) OR MariaDB Galera
+# Version chosen from provisioning form:
+#   mysql_vendor: percona | mariadb
+#   mysql_version: percona: 8.0 / 5.7  | mariadb: 10.6 / 10.11 / 11 / 11.0 / ...
+# =====================================================
+
+# =====================================================
+# Step 0: Guard
+# =====================================================
+- name: Validate mysql_vendor
+  assert:
+    that:
+      - mysql_vendor is defined
+      - mysql_vendor in ['percona', 'mariadb']
+    fail_msg: "mysql_vendor must be one of: percona, mariadb"
+  when: mysql_install_software | default(true) | bool
+
+# =====================================================
+# Step 1: Base OS packages
+# =====================================================
+# Update apt cache. If a third-party repo (e.g. Monarx) is broken, try disabling it then update.
+- name: Update apt cache
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 3600
+  register: apt_update_mysql_galera
+  when:
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+# When apt update fails (e.g. broken repo without InRelease), temporarily disable known problematic third-party repos and retry
+- name: Temporarily disable repo files that may break apt update (e.g. repository.monarx.com)
+  become: yes
+  shell: |
+    for f in /etc/apt/sources.list.d/*.list; do
+      [ -f "$f" ] && grep -qE 'monarx' "$f" 2>/dev/null && mv -n "$f" "$f.bak.disabled" 2>/dev/null && echo "Disabled $f"
+    done
+    true
+  register: disable_broken_repos
+  when:
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+    - apt_update_mysql_galera is failed
+
+- name: Retry apt update after disabling broken repos
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 0
+  register: apt_update_retry
+  when:
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+    - apt_update_mysql_galera is failed
+
+- name: Fail if apt update still not possible after disabling broken repos
+  fail:
+    msg: >
+      apt update failed. On the node fix or remove broken repos, e.g.:
+      sudo rm -f /etc/apt/sources.list.d/*monarx* /etc/apt/sources.list.d/*questing* 2>/dev/null
+      sudo apt-get update
+  when:
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+    - apt_update_mysql_galera is failed
+    - apt_update_retry is failed
+
+- name: Install base packages (Debian/Ubuntu)
+  become: yes
+  apt:
+    name:
+      - wget
+      - curl
+      - vim
+      - net-tools
+      - rsync
+      - socat
+      - ca-certificates
+      - gnupg2
+      - lsb-release
+      - apt-transport-https
+    state: present
+  when:
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+# =====================================================
+# Step 2: Hostname & /etc/hosts (optional cluster)
+# =====================================================
+- name: Determine node index in cluster
+  set_fact:
+    node_index: "{{ (mysql_galera_nodes | default([])).index(inventory_hostname) + 1 }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - inventory_hostname in (mysql_galera_nodes | default([]))
+
+- name: Set default node index
+  set_fact:
+    node_index: 1
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - node_index is not defined
+
+- name: Set hostname for Galera node
+  become: yes
+  hostname:
+    name: "galera-node{{ node_index | default(1) }}"
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: Build /etc/hosts entries for all Galera nodes
+  set_fact:
+    galera_hosts_entries: |
+      {% for node in mysql_galera_nodes | default([]) %}
+      {% set node_ip = node | string | trim %}
+      {% set node_name = 'galera-node' ~ loop.index %}
+      {{ node_ip }} {{ node_name }}
+      {% endfor %}
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: Update /etc/hosts with all Galera nodes
+  become: yes
+  lineinfile:
+    path: /etc/hosts
+    line: "{{ item }}"
+    regexp: "^{{ item.split()[0] if item.split() | length > 0 else item }}"
+    state: present
+  loop: "{{ galera_hosts_entries.split('\n') | map('trim') | reject('equalto', '') | list }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - galera_hosts_entries is defined
+
+# =====================================================
+# Step 3: Firewall ports (best-effort)
+# =====================================================
+- name: Allow firewall ports for Galera (ufw)
+  become: yes
+  ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop:
+    - "{{ mysql_port | default(3306) }}"
+    - "4567"
+    - "4568"
+    - "4444"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - ansible_facts['os_family'] == "Debian"
+  ignore_errors: true
+
+# =====================================================
+# Step 4: Time sync
+# =====================================================
+- name: Install chrony (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: chrony
+    state: present
+  when: ansible_facts['os_family'] == "Debian"
+
+- name: Configure timezone
+  become: yes
+  timezone:
+    name: "{{ mysql_timezone | default('UTC') }}"
+
+- name: Enable and start chronyd
+  become: yes
+  systemd:
+    name: chronyd
+    enabled: yes
+    state: started
+
+# =====================================================
+# Step 5: Vendor-specific repo setup
+# =====================================================
+
+# ---------------------------
+# 5A) PERCONA repo setup
+# ---------------------------
+# Normalize version from form/API (e.g. "8" or 8 -> "8.0"); use a separate var so extra_vars cannot override it
+- name: Set Percona mysql_version_canonical (8/8.0 -> 8.0, 5/5.7 -> 5.7)
+  set_fact:
+    mysql_version_canonical: "{{ '8.0' if (mysql_version | string) in ['8', '8.0'] else ('5.7' if (mysql_version | string) in ['5', '5.7'] else (mysql_version | string)) }}"
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_version is defined
+
+- name: Validate Percona version selection
+  assert:
+    that:
+      - mysql_version_canonical is defined
+      - mysql_version_canonical in ['8.0', '5.7']
+    fail_msg: "Unsupported Percona version {{ mysql_version }} (normalized: {{ mysql_version_canonical }}). Allowed: 8.0, 5.7"
+  when:
+    - mysql_install_software | default(true) | bool
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+# Percona APT: use pxc80/pxc57 (no hyphen); see https://docs.percona.com/percona-xtradb-cluster/8.0/apt.html
+- name: Map Percona version to repo command (Debian/Ubuntu)
+  set_fact:
+    mysql_percona_repo_cmd: "setup"
+    mysql_percona_repo_name: "{{ 'pxc80' if mysql_version_canonical == '8.0' else 'pxc57' }}"
+    mysql_percona_repo_component: ""
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Download percona-release package
+  become: yes
+  get_url:
+    url: "https://repo.percona.com/apt/percona-release_latest.generic_all.deb"
+    dest: "/tmp/percona-release_latest.generic_all.deb"
+    mode: "0644"
+    force: yes
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Install percona-release package
+  become: yes
+  apt:
+    deb: "/tmp/percona-release_latest.generic_all.deb"
+    state: present
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Restore disabled Percona repo files (*.list.bak -> *.list)
+  become: yes
+  find:
+    paths: /etc/apt/sources.list.d
+    patterns: "percona-*.list.bak"
+  register: percona_bak_files
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Rename *.list.bak -> *.list
+  become: yes
+  command: mv -f "{{ item.path }}" "{{ item.path[:-4] if item.path[-4:] == '.bak' else item.path }}"
+  loop: "{{ percona_bak_files.files | default([]) }}"
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+    - (percona_bak_files.matched | default(0) | int) > 0
+  changed_when: true
+
+- name: Configure Percona repository based on selected version
+  become: yes
+  command: >
+    percona-release {{ mysql_percona_repo_cmd }}
+    {{ mysql_percona_repo_name }}
+    {{ mysql_percona_repo_component }}
+  environment:
+    PERCONA_TELEMETRY_DISABLE: "1"
+  changed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: apt update after Percona repo config
+  become: yes
+  apt:
+    update_cache: yes
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Verify Percona packages visible
+  become: yes
+  command: "apt-cache show percona-xtradb-cluster-server"
+  register: percona_pkg_visible
+  changed_when: false
+  failed_when: percona_pkg_visible.rc != 0
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+# ---------------------------
+# 5B) MARIADB repo setup
+# ---------------------------
+# Catatan:
+# - Kalau kamu mau pakai MariaDB official repo (recommended untuk pilih versi spesifik),
+#   kita setup repo MariaDB berdasarkan mysql_version.
+# - Kalau kamu mau pakai repo bawaan Ubuntu (versi mengikuti distro), kamu bisa skip semua repo setup MariaDB.
+
+- name: Validate MariaDB version selection
+  assert:
+    that:
+      - mysql_version is defined
+      - mysql_version is match('^(10\\.(3|4|5|6|7|8|9|10|11)|11(\\.\\d+)?|12(\\.\\d+)?)$')
+    fail_msg: "MariaDB version {{ mysql_version }} invalid. Example allowed: 10.11, 11.4, 11.8, 12.3"
+  when:
+    - mysql_install_software | default(true) | bool
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Install MariaDB repo keyring package (best-effort)
+  become: yes
+  apt:
+    name:
+      - software-properties-common
+    state: present
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Add MariaDB official repository (Debian/Ubuntu) - uses mariadb_repo_setup
+  become: yes
+  get_url:
+    url: "https://downloads.mariadb.com/MariaDB/mariadb_repo_setup"
+    dest: "/usr/local/bin/mariadb_repo_setup"
+    mode: "0755"
+    force: yes
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+
+# mariadb_repo_setup requires major.minor (e.g. 11.4, 11.8), not just "11". Map 11/11.0/true -> 11.4.
+- name: Set MariaDB repo version for mariadb_repo_setup (requires major.minor)
+  set_fact:
+    mariadb_repo_version: "{{ '11.4' if (((mysql_version | string) in ['11', '11.0']) or (mysql_version == true)) else (mysql_version | string) }}"
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+
+# On Ubuntu non-LTS (e.g. questing 25.04), mariadb_repo_setup refuses to run. Use --os-type/--os-version
+# to point at a supported LTS (noble) so the repo is configured. See MariaDB docs: "If you want to run
+# this script on an unsupported OS that you believe to be package-compatible with an OS that is supported..."
+- name: Set MariaDB repo OS override for Ubuntu non-LTS (e.g. questing)
+  set_fact:
+    mariadb_repo_os_override: true
+    mariadb_repo_os_version: "noble"
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+    - (ansible_distribution | default('') | lower) == 'ubuntu'
+    - (ansible_distribution_release | default('') | lower) not in ['focal', 'jammy', 'noble']
+
+- name: Run mariadb_repo_setup for selected version (supported Ubuntu LTS)
+  become: yes
+  command: >
+    /usr/local/bin/mariadb_repo_setup
+    --mariadb-server-version="mariadb-{{ mariadb_repo_version }}"
+    --skip-maxscale
+    --skip-tools
+  changed_when: false
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+    - not (mariadb_repo_os_override | default(false) | bool)
+
+- name: Run mariadb_repo_setup for selected version (Ubuntu non-LTS override to noble)
+  become: yes
+  command: >
+    /usr/local/bin/mariadb_repo_setup
+    --mariadb-server-version="mariadb-{{ mariadb_repo_version }}"
+    --skip-maxscale
+    --skip-tools
+    --os-type=ubuntu
+    --os-version={{ mariadb_repo_os_version }}
+  changed_when: false
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+    - mariadb_repo_os_override | default(false) | bool
+
+- name: apt update after MariaDB repo config
+  become: yes
+  apt:
+    update_cache: yes
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+
+# =====================================================
+# Step 6: Install software (Vendor-specific)
+# =====================================================
+
+# 6A) Percona install
+- name: Ensure dpkg state healthy (Percona)
+  become: yes
+  command: "{{ item }}"
+  loop:
+    - "dpkg --configure -a"
+    - "apt-get -f install -y"
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Remove libdbd-mysql-perl before Percona install (avoids held broken packages)
+  become: yes
+  shell: |
+    apt-mark unhold libdbd-mysql-perl 2>/dev/null || true
+    apt-get remove -y --allow-change-held-packages libdbd-mysql-perl 2>/dev/null || true
+    if dpkg -l libdbd-mysql-perl 2>/dev/null | grep -qE "^.i"; then
+      dpkg --remove --force-depends libdbd-mysql-perl || true
+    fi
+    apt-get autoremove -y 2>/dev/null || true
+    apt-get update -qq 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Fix broken apt state before Percona install
+  become: yes
+  command: apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -f install
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+# Hanya jalankan purge bila force_clean_install=true (default: false). Menghindari postrm panjang
+# dan proses numpuk tiap run; untuk clean reinstall pass -e force_clean_install=true.
+- name: Check if Percona server is installed (skip purge when nothing to remove)
+  become: yes
+  command: dpkg -l percona-xtradb-cluster-server 2>/dev/null | grep -qE '^ii'
+  register: percona_server_installed
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+    - force_clean_install | default(false) | bool
+
+- name: Purge old Percona packages (hanya bila force_clean_install=true dan paket terpasang)
+  become: yes
+  shell: |
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get remove -y --allow-change-held-packages --purge percona-xtradb-cluster-server percona-xtradb-cluster-client percona-xtrabackup-80 percona-xtradb-cluster-common 2>/dev/null || true
+    apt-get autoremove -y 2>/dev/null || true
+    apt-get update -qq 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+    - force_clean_install | default(false) | bool
+    - percona_server_installed is defined and percona_server_installed.rc == 0
+
+# Workaround: Ubuntu 22.04 libdbd-mysql-perl Depends: libperconaserverclient22 which is not
+# available (Percona ps-80 has libperconaserverclient21). Install client+common first, then
+# server with --force-pre-depends to skip Pre-Depends: libdbd-mysql-perl.
+- name: Install Percona client and common first (no libdbd-mysql-perl dependency)
+  become: yes
+  shell: |
+    export DEBIAN_FRONTEND=noninteractive
+    export PERCONA_TELEMETRY_DISABLE=1
+    apt-get update -qq
+    apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+      --allow-change-held-packages -o APT::Install-Recommends=no \
+      percona-xtradb-cluster-client percona-xtradb-cluster-common
+  args:
+    executable: /bin/bash
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Hold libdbd-mysql-perl so server install does not pull it in (unavailable libperconaserverclient22)
+  become: yes
+  command: apt-mark hold libdbd-mysql-perl
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Download and install Percona XtraDB Cluster server with force-pre-depends (skip libdbd-mysql-perl)
+  become: yes
+  shell: |
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    export PERCONA_TELEMETRY_DISABLE=1
+    cd /tmp
+    apt-get download percona-xtradb-cluster-server
+    dpkg -i --force-depends percona-xtradb-cluster-server_*.deb
+  args:
+    executable: /bin/bash
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+  register: percona_server_force_install
+  failed_when: false
+
+# Do not run apt-get -f install here; it would remove the server we just force-installed.
+
+- name: Install percona-xtrabackup-80 via dpkg (avoid apt fixing broken deps and removing server)
+  become: yes
+  shell: |
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    export PERCONA_TELEMETRY_DISABLE=1
+    cd /tmp
+    apt-get download percona-xtrabackup-80
+    dpkg -i --force-depends percona-xtrabackup-80_*.deb || true
+  args:
+    executable: /bin/bash
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+  failed_when: false
+
+- name: Install rsync and socat via apt
+  become: yes
+  apt:
+    name: [rsync, socat]
+    state: present
+    install_recommends: no
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Unhold libdbd-mysql-perl after Percona install complete
+  become: yes
+  command: apt-mark unhold libdbd-mysql-perl
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_vendor == 'percona'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Stop and disable percona-telemetry-agent (best-effort)
+  become: yes
+  systemd:
+    name: percona-telemetry-agent
+    state: stopped
+    enabled: no
+  ignore_errors: true
+  when:
+    - mysql_vendor == 'percona'
+    - mysql_galera_cluster | default(false) | bool
+
+# 6B) MariaDB install (Galera)
+- name: Ensure dpkg state healthy (MariaDB)
+  become: yes
+  command: "{{ item }}"
+  loop:
+    - "dpkg --configure -a"
+    - "apt-get -f install -y"
+  changed_when: false
+  failed_when: false
+  when:
+    - mysql_vendor == 'mariadb'
+    - ansible_facts['os_family'] == "Debian"
+
+- name: Install MariaDB server + Galera packages
+  become: yes
+  apt:
+    name:
+      - mariadb-server
+      - mariadb-client
+      - galera-4
+      - rsync
+      - socat
+    state: present
+    install_recommends: no
+  environment:
+    DEBIAN_FRONTEND: "noninteractive"
+  when:
+    - mysql_vendor == 'mariadb'
+    - mysql_install_software | default(true) | bool
+    - ansible_facts['os_family'] == "Debian"
+
+# =====================================================
+# Step 7: Stop DB service (do not start yet)
+# =====================================================
+
+- name: Set mysql_service_name default by vendor
+  set_fact:
+    mysql_service_name: "{{ 'mysql' if mysql_vendor == 'percona' else 'mariadb' }}"
+  when: mysql_service_name is not defined
+
+- name: Stop database service (do not start yet)
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: stopped
+    enabled: no
+  failed_when: false
+  when: mysql_galera_cluster | default(false) | bool

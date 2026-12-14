@@ -1,0 +1,168 @@
+---
+# Enable MySQL/MariaDB binary logging + local binlog archive for PITR.
+# Variables:
+#   storage_path (default /var/lib/mysql/binlog_archive)
+#   retention_days (default 7)
+#   storage_type (local|s3) — s3 uses aws cli if present
+
+- name: Display MySQL binlog PITR configuration
+  debug:
+    msg: |
+      Configuring MySQL binlog PITR:
+        Storage type: {{ storage_type | default('local') }}
+        Storage path: {{ storage_path | default('/var/lib/mysql/binlog_archive') }}
+        Retention days: {{ retention_days | default(7) }}
+
+- name: Set binlog archive facts
+  set_fact:
+    mysql_binlog_archive: "{{ storage_path | default('/var/lib/mysql/binlog_archive') }}"
+    mysql_binlog_retention_days: "{{ retention_days | default(7) | int }}"
+
+- name: Create binlog archive directory
+  become: yes
+  file:
+    path: "{{ mysql_binlog_archive }}"
+    state: directory
+    owner: mysql
+    group: mysql
+    mode: '0750'
+  when: (storage_type | default('local')) == 'local'
+  ignore_errors: yes
+
+- name: Ensure binlog archive directory exists
+  become: yes
+  file:
+    path: "{{ mysql_binlog_archive }}"
+    state: directory
+    mode: '0750'
+  when: (storage_type | default('local')) == 'local'
+
+- name: Detect MySQL conf.d directory
+  become: yes
+  shell: |
+    if [ -d /etc/mysql/mysql.conf.d ]; then echo /etc/mysql/mysql.conf.d
+    elif [ -d /etc/mysql/conf.d ]; then echo /etc/mysql/conf.d
+    elif [ -d /etc/my.cnf.d ]; then echo /etc/my.cnf.d
+    else mkdir -p /etc/mysql/conf.d; echo /etc/mysql/conf.d
+    fi
+  register: mysql_conf_d
+  changed_when: false
+
+- name: Write MySQL binlog PITR drop-in
+  become: yes
+  copy:
+    dest: "{{ mysql_conf_d.stdout }}/99-dbone-binlog-pitr.cnf"
+    mode: '0644'
+    content: |
+      # Managed by dbOne configure_pitr (MySQL binlog)
+      [mysqld]
+      log_bin = mysql-bin
+      binlog_format = ROW
+      sync_binlog = 1
+      binlog_expire_logs_seconds = {{ (mysql_binlog_retention_days | int) * 86400 }}
+      # Keep enough history for PITR window
+      max_binlog_size = 256M
+
+- name: Install binlog archive helper script
+  become: yes
+  copy:
+    dest: /usr/local/bin/dbone-mysql-binlog-archive.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      ARCHIVE="{{ mysql_binlog_archive }}"
+      TYPE="{{ storage_type | default('local') }}"
+      # Flush current binlog so archive can copy closed files
+      mysqladmin flush-logs 2>/dev/null || mysql -e "FLUSH BINARY LOGS;" 2>/dev/null || true
+      INDEX=$(ls /var/lib/mysql/mysql-bin.index 2>/dev/null || ls /var/lib/mysql/binlog.index 2>/dev/null || true)
+      DATADIR=/var/lib/mysql
+      shopt -s nullglob
+      for f in "$DATADIR"/mysql-bin.[0-9]* "$DATADIR"/binlog.[0-9]*; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f")
+        # Skip the active (last) file — still being written
+        if [ -n "$INDEX" ] && [ "$(tail -1 "$INDEX" | tr -d '\r')" = "./$base" ] || \
+           [ -n "$INDEX" ] && [ "$(tail -1 "$INDEX" | tr -d '\r')" = "$base" ]; then
+          continue
+        fi
+        if [ "$TYPE" = "s3" ]; then
+          aws s3 cp "$f" "s3://{{ storage_path }}/$base" --only-show-errors || true
+        else
+          mkdir -p "$ARCHIVE"
+          cp -n "$f" "$ARCHIVE/$base" 2>/dev/null || cp -u "$f" "$ARCHIVE/$base"
+        fi
+      done
+      # Prune local archive older than retention
+      if [ "$TYPE" = "local" ] && [ -d "$ARCHIVE" ]; then
+        find "$ARCHIVE" -type f -mtime +{{ mysql_binlog_retention_days | int }} -delete 2>/dev/null || true
+      fi
+
+- name: Install systemd timer for binlog archive (hourly)
+  become: yes
+  copy:
+    dest: /etc/systemd/system/dbone-mysql-binlog-archive.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=dbOne MySQL binlog archive for PITR
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/dbone-mysql-binlog-archive.sh
+
+- name: Install systemd timer unit
+  become: yes
+  copy:
+    dest: /etc/systemd/system/dbone-mysql-binlog-archive.timer
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Hourly dbOne MySQL binlog archive
+      [Timer]
+      OnCalendar=hourly
+      Persistent=true
+      [Install]
+      WantedBy=timers.target
+
+- name: Detect MySQL service name
+  become: yes
+  shell: |
+    if systemctl list-unit-files | grep -q '^mysqld\.service'; then echo mysqld
+    elif systemctl list-unit-files | grep -q '^mysql\.service'; then echo mysql
+    elif systemctl list-unit-files | grep -q '^mariadb\.service'; then echo mariadb
+    else echo mysql
+    fi
+  register: mysql_svc
+  changed_when: false
+
+- name: Restart MySQL to enable binlog settings
+  become: yes
+  systemd:
+    name: "{{ mysql_svc.stdout }}"
+    state: restarted
+
+- name: Enable and start binlog archive timer
+  become: yes
+  systemd:
+    name: dbone-mysql-binlog-archive.timer
+    enabled: yes
+    state: started
+    daemon_reload: yes
+
+- name: Run initial binlog archive
+  become: yes
+  command: /usr/local/bin/dbone-mysql-binlog-archive.sh
+  ignore_errors: yes
+
+- name: Verify log_bin is ON
+  become: yes
+  shell: |
+    mysql -N -e "SHOW VARIABLES LIKE 'log_bin';" 2>/dev/null \
+      || mysql -uroot -N -e "SHOW VARIABLES LIKE 'log_bin';" 2>/dev/null \
+      || echo "log_bin unknown"
+  register: log_bin_check
+  changed_when: false
+
+- name: Display binlog status
+  debug:
+    msg: "{{ log_bin_check.stdout | trim }}"

@@ -1,0 +1,279 @@
+---
+- name: Set default engine if not provided
+  set_fact:
+    engine: "{{ engine | default('postgresql') }}"
+
+- name: Detect database engine - normalize engine string
+  set_fact:
+    db_engine: "{{ (engine | default('postgresql') | string | lower) | trim }}"
+
+- name: Detect database engine - set flags
+  set_fact:
+    is_postgres: "{{ (db_engine in ['postgresql', 'timescaledb', 'pgedge']) | bool }}"
+    is_mysql: "{{ (db_engine in ['mysql', 'mariadb', 'percona']) | bool }}"
+    is_redis: "{{ (db_engine in ['redis', 'valkey']) | bool }}"
+    is_mongodb: "{{ ('mongodb' in db_engine or db_engine in ['percona-mongodb']) | bool }}"
+    is_elasticsearch: "{{ (db_engine in ['elasticsearch', 'opensearch'] or 'elasticsearch' in db_engine) | bool }}"
+    is_mongodb_shard: "{{ (ha_mode | default('') | lower) in ['mongodb-shard', 'shard', 'sharded'] or (ansible_role | default('') | lower) == 'mongodb_shard' or (topology | default('') | lower) in ['mongodb-shard', 'shard', 'sharded'] }}"
+
+- name: Prepare stop metadata for PostgreSQL/Patroni
+  when: is_postgres | default(false)
+  set_fact:
+    stop_node_postgresql_port: "{{ postgresql_port | default(5432) | int }}"
+    patroni_unit_candidates:
+      - "{{ 'patroni-' + (postgresql_port | default(5432) | string) }}"
+      - "patroni"
+    postgres_exporter_units:
+      - "postgres_exporter"
+      - "postgres_exporter.service"
+      - "prometheus-postgres-exporter"
+      - "prometheus-postgres-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Prepare stop metadata for MySQL/MariaDB/Percona
+  when: is_mysql | default(false)
+  set_fact:
+    stop_node_mysql_port: "{{ mysql_port | default(3306) | int }}"
+    mysql_exporter_units:
+      - "mysqld_exporter"
+      - "mysqld_exporter.service"
+      - "mysql_exporter"
+      - "mysql_exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Detect MySQL systemd unit for stop
+  when: is_mysql | default(false)
+  become: yes
+  shell: |
+    set -e
+    VENDOR="{{ mysql_vendor | default('mysql') | lower }}"
+    if [ "$VENDOR" = "mariadb" ]; then CANDIDATES="mariadb mysql mysqld"; else CANDIDATES="mysqld mysql mariadb"; fi
+    for u in $CANDIDATES; do
+      if systemctl is-active --quiet "$u" 2>/dev/null; then echo "$u"; exit 0; fi
+    done
+    for u in $CANDIDATES; do
+      if systemctl list-unit-files "${u}.service" 2>/dev/null | grep -q "${u}.service"; then echo "$u"; exit 0; fi
+    done
+    if [ "$VENDOR" = "mariadb" ]; then echo mariadb; else echo mysql; fi
+  args:
+    executable: /bin/bash
+  register: mysql_svc_detect
+  changed_when: false
+
+- name: Set detected MySQL service name for stop
+  when: is_mysql | default(false)
+  set_fact:
+    mysql_service_name: "{{ mysql_svc_detect.stdout | trim }}"
+
+- name: Prepare stop metadata for Redis
+  when: is_redis | default(false)
+  set_fact:
+    stop_node_redis_port: "{{ redis_port | default(6379) | int }}"
+    redis_service_name: "{{ 'redis' if db_engine == 'redis' else 'valkey' }}"
+    redis_exporter_units:
+      - "redis_exporter"
+      - "redis_exporter.service"
+      - "prometheus-redis-exporter"
+      - "prometheus-redis-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+# ============================================================================
+# PostgreSQL/Patroni Stop
+# ============================================================================
+- name: Stop Patroni service via systemd
+  when: is_postgres | default(false)
+  become: yes
+  block:
+    - name: Stop port-specific Patroni unit
+      systemd:
+        name: "{{ patroni_unit_candidates[0] }}"
+        state: stopped
+        daemon_reload: yes
+      register: patroni_stop_result
+  rescue:
+    - name: Stop default Patroni unit
+      become: yes
+      systemd:
+        name: "{{ patroni_unit_candidates[1] }}"
+        state: stopped
+        daemon_reload: yes
+      register: patroni_stop_result
+
+- name: Ensure Patroni stop succeeded
+  when: is_postgres | default(false)
+  assert:
+    that:
+      - patroni_stop_result is succeeded
+    fail_msg: "Failed to stop Patroni service on the target node."
+
+# ============================================================================
+# MySQL/MariaDB/Percona Stop
+# ============================================================================
+- name: Stop MySQL service via systemd
+  when: is_mysql | default(false)
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: stopped
+    daemon_reload: yes
+  register: mysql_stop_result
+
+- name: Ensure MySQL stop succeeded
+  when: is_mysql | default(false)
+  assert:
+    that:
+      - mysql_stop_result is succeeded
+    fail_msg: "Failed to stop MySQL service on the target node."
+
+# ============================================================================
+# Redis Stop
+# ============================================================================
+- name: Stop Redis service via systemd
+  when: is_redis | default(false)
+  become: yes
+  systemd:
+    name: "{{ redis_service_name }}"
+    state: stopped
+    daemon_reload: yes
+  register: redis_stop_result
+
+- name: Ensure Redis stop succeeded
+  when: is_redis | default(false)
+  assert:
+    that:
+      - redis_stop_result is succeeded
+    fail_msg: "Failed to stop Redis service on the target node."
+
+# ============================================================================
+# Exporter Services Stop
+# ============================================================================
+- name: Stop PostgreSQL exporter services
+  when: is_postgres | default(false) and (stop_exporters | default(false))
+  become: yes
+  block:
+    - name: Stop exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ postgres_exporter_units }}"
+      register: postgres_exporter_stop_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter stop outcome
+      debug:
+        msg: "postgres_exporter stop attempted on units: {{ postgres_exporter_units }}"
+
+- name: Stop MySQL exporter services
+  when: is_mysql | default(false) and (stop_exporters | default(false))
+  become: yes
+  block:
+    - name: Stop exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ mysql_exporter_units }}"
+      register: mysql_exporter_stop_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter stop outcome
+      debug:
+        msg: "mysql_exporter stop attempted on units: {{ mysql_exporter_units }}"
+
+- name: Stop Redis exporter services
+  when: is_redis | default(false) and (stop_exporters | default(false))
+  become: yes
+  block:
+    - name: Stop exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ redis_exporter_units }}"
+      register: redis_exporter_stop_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter stop outcome
+      debug:
+        msg: "redis_exporter stop attempted on units: {{ redis_exporter_units }}"
+
+- name: Stop node exporter services
+  when: stop_node_exporter | default(false)
+  become: yes
+  block:
+    - name: Stop node exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: "{{ node_exporter_units }}"
+      register: node_exporter_stop_results
+      failed_when: false
+      changed_when: false
+    - name: Report node exporter stop outcome
+      debug:
+        msg: "node_exporter stop attempted on units: {{ node_exporter_units }}"
+
+# ============================================================================
+# Summary
+# ============================================================================
+- name: Display stop summary for PostgreSQL
+  when: is_postgres | default(false)
+  debug:
+    msg: >-
+      Patroni stop complete for port {{ stop_node_postgresql_port }}. Service stopped successfully.
+
+- name: Display stop summary for MySQL
+  when: is_mysql | default(false)
+  debug:
+    msg: >-
+      MySQL stop complete for port {{ stop_node_mysql_port }}. Service {{ mysql_service_name }} stopped successfully.
+
+- name: Display stop summary for Redis
+  when: is_redis | default(false)
+  debug:
+    msg: >-
+      Redis stop complete for port {{ stop_node_redis_port }}. Service {{ redis_service_name }} stopped successfully.
+
+# ============================================================================
+# MongoDB / Elasticsearch Stop
+# ============================================================================
+- name: Stop MongoDB units
+  when: is_mongodb | default(false)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop: "{{ ['mongos', 'mongod-shard', 'mongod-config', 'mongod', 'mongodb_exporter'] }}"
+  failed_when: false
+
+- name: Stop Elasticsearch units
+  when: is_elasticsearch | default(false)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - elasticsearch_exporter
+    - elasticsearch
+  failed_when: false
+
+- name: Display stop summary for MongoDB
+  when: is_mongodb | default(false)
+  debug:
+    msg: "MongoDB stop complete (shard={{ is_mongodb_shard | default(false) }})."
+
+- name: Display stop summary for Elasticsearch
+  when: is_elasticsearch | default(false)
+  debug:
+    msg: "Elasticsearch stop complete."
+

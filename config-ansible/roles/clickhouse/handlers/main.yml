@@ -1,0 +1,7 @@
+---
+- name: Restart ClickHouse
+  become: yes
+  systemd:
+    name: clickhouse-server
+    state: restarted
+    daemon_reload: yes

@@ -1,0 +1,643 @@
+---
+- name: Prepare rebuild metadata
+  set_fact:
+    rebuild_postgresql_port: "{{ postgresql_port | default(5432) | int }}"
+    rebuild_patroni_rest_port: "{{ patroni_rest_port | default(8008) | int }}"
+    patroni_unit_candidates:
+      - "{{ 'patroni-' + (postgresql_port | default(5432) | string) }}"
+      - "patroni"
+    wait_for_postgres_host: "{{ wait_for_postgres_host | default('127.0.0.1') }}"
+    postgres_exporter_units:
+      - "postgres_exporter"
+      - "postgres_exporter.service"
+      - "prometheus-postgres-exporter"
+      - "prometheus-postgres-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Get node IP address
+  set_fact:
+    node_ip: "{{ ansible_default_ipv4.address | default(ansible_host) | default('127.0.0.1') }}"
+    patroni_role: "unknown"
+    patroni_api_available: false
+
+- name: Verify node is a replica before rebuild
+  uri:
+    url: "http://{{ node_ip }}:{{ rebuild_patroni_rest_port }}/patroni"
+    method: GET
+    status_code: [200, 404, 503, 500]
+  register: patroni_info
+  failed_when: false
+  changed_when: false
+
+- name: Extract Patroni role from API response
+  set_fact:
+    patroni_role: "{{ patroni_info.json.role | default('unknown') | lower }}"
+    patroni_api_available: true
+  when: 
+    - patroni_info.status == 200
+    - patroni_info.json is defined
+    - patroni_info.json.role is defined
+
+- name: Set default values when API unavailable
+  set_fact:
+    patroni_role: "unknown"
+    patroni_api_available: false
+  when: not (patroni_info.status == 200 and patroni_info.json is defined and patroni_info.json.role is defined)
+
+- name: Warn if Patroni API is unavailable
+  debug:
+    msg: "WARNING: Patroni REST API is unavailable (status: {{ patroni_info.status }}). Cannot verify node role. Proceeding with rebuild assuming this is a replica node."
+  when: not patroni_api_available | bool
+
+- name: Check if node is primary (rebuild only for replicas)
+  assert:
+    that:
+      - patroni_role != 'leader'
+    fail_msg: "Cannot rebuild replica: node is currently the primary/leader (role: {{ patroni_role }}). Perform switchover first before rebuilding."
+    success_msg: "Node role verified: {{ patroni_role }}. Proceeding with rebuild."
+  when: patroni_api_available | bool
+
+- name: Warn about proceeding without role verification
+  debug:
+    msg: "Proceeding with rebuild without role verification. Ensure this is not the primary node."
+  when: not patroni_api_available | bool
+
+- name: Stop Patroni service
+  become: yes
+  block:
+    - name: Stop port-specific Patroni unit
+      systemd:
+        name: "{{ patroni_unit_candidates[0] }}"
+        state: stopped
+      register: patroni_stop_result
+      failed_when: false
+  rescue:
+    - name: Stop default Patroni unit
+      become: yes
+      systemd:
+        name: "{{ patroni_unit_candidates[1] }}"
+        state: stopped
+      register: patroni_stop_result
+      failed_when: false
+
+- name: Verify Patroni is stopped
+  assert:
+    that:
+      - patroni_stop_result is defined
+      - patroni_stop_result.failed is not defined or patroni_stop_result.failed == false
+    fail_msg: "Failed to stop Patroni service on the target node."
+
+- name: Wait a moment for Patroni to fully stop
+  pause:
+    seconds: 3
+
+- name: Check if data directory exists
+  become: yes
+  stat:
+    path: "{{ data_directory }}"
+  register: data_dir_stat
+  when: data_directory is defined and data_directory | length > 0
+  failed_when: false
+  changed_when: false
+
+- name: Set default for data_dir_stat if not checked
+  set_fact:
+    data_dir_stat: {"stat": {"exists": false}}
+  when: data_directory is not defined or data_directory | length == 0
+
+- name: Remove PostgreSQL data directory completely
+  become: yes
+  shell: |
+    rm -rf "{{ data_directory }}"
+  when: 
+    - data_directory is defined and data_directory | length > 0
+    - data_dir_stat.stat.exists | default(false)
+
+- name: Remove Patroni state files and directories
+  become: yes
+  shell: |
+    rm -rf /var/lib/postgresql/.patroni
+    rm -f /var/lib/postgresql/patroni.dynamic.json
+  failed_when: false
+  changed_when: false
+
+- name: Remove Patroni dynamic config from data directory if exists
+  become: yes
+  shell: |
+    rm -f "{{ data_directory }}/patroni.dynamic.json"
+  when: data_directory is defined and data_directory | length > 0
+  failed_when: false
+  changed_when: false
+
+- name: Remove any existing Patroni replication slots info
+  become: yes
+  shell: |
+    rm -f /var/lib/postgresql/.pgpass
+    rm -f /tmp/pgpass
+  failed_when: false
+  changed_when: false
+
+- name: Ensure data directory parent exists
+  become: yes
+  file:
+    path: "{{ data_directory | dirname }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+  when: data_directory is defined and data_directory | length > 0
+
+- name: Ensure data directory is completely empty
+  become: yes
+  shell: |
+    if [ -d "{{ data_directory }}" ]; then
+      rm -rf "{{ data_directory }}"/*
+      rm -rf "{{ data_directory }}"/.* 2>/dev/null || true
+    else
+      mkdir -p "{{ data_directory }}"
+    fi
+    chown -R postgres:postgres "{{ data_directory }}"
+    chmod 0700 "{{ data_directory }}"
+  when: data_directory is defined and data_directory | length > 0
+
+- name: Set default Patroni config path if not provided
+  set_fact:
+    patroni_config_path: "/etc/patroni/patroni-{{ rebuild_postgresql_port }}.yml"
+  when: patroni_config_path is not defined or patroni_config_path | length == 0
+
+- name: Verify Patroni config exists
+  become: yes
+  stat:
+    path: "{{ patroni_config_path }}"
+  register: patroni_config_stat
+  failed_when: false
+  changed_when: false
+
+- name: Warn if Patroni config is missing
+  debug:
+    msg: "WARNING: Patroni config file {{ patroni_config_path }} not found. Patroni may fail to start. Ensure config is present."
+  when: not patroni_config_stat.stat.exists | default(false)
+
+- name: Reload systemd daemon
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Check for Patroni service files in filesystem
+  become: yes
+  shell: |
+    if [ -f "/etc/systemd/system/{{ patroni_unit_candidates[0] }}.service" ]; then
+      echo "{{ patroni_unit_candidates[0] }}"
+    elif [ -f "/etc/systemd/system/{{ patroni_unit_candidates[1] }}.service" ]; then
+      echo "{{ patroni_unit_candidates[1] }}"
+    elif [ -f "/usr/lib/systemd/system/{{ patroni_unit_candidates[0] }}.service" ]; then
+      echo "{{ patroni_unit_candidates[0] }}"
+    elif [ -f "/usr/lib/systemd/system/{{ patroni_unit_candidates[1] }}.service" ]; then
+      echo "{{ patroni_unit_candidates[1] }}"
+    else
+      echo "none"
+    fi
+  register: existing_patroni_unit
+  changed_when: false
+  failed_when: false
+
+- name: Reload systemd if service file exists but not registered
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when: existing_patroni_unit.stdout != "none"
+
+- name: Check which Patroni service is registered in systemd
+  become: yes
+  shell: |
+    if systemctl list-unit-files | grep -q "{{ patroni_unit_candidates[0] }}"; then
+      echo "{{ patroni_unit_candidates[0] }}"
+    elif systemctl list-unit-files | grep -q "{{ patroni_unit_candidates[1] }}"; then
+      echo "{{ patroni_unit_candidates[1] }}"
+    else
+      echo "{{ existing_patroni_unit.stdout }}"
+    fi
+  register: registered_patroni_unit
+  changed_when: false
+  failed_when: false
+  when: existing_patroni_unit.stdout != "none"
+
+- name: Set final Patroni unit name (if service exists)
+  set_fact:
+    final_patroni_unit: "{{ registered_patroni_unit.stdout | default(existing_patroni_unit.stdout) }}"
+  when: 
+    - existing_patroni_unit.stdout is defined 
+    - existing_patroni_unit.stdout != "none"
+    - final_patroni_unit is not defined
+
+- name: Ensure final_patroni_unit is set
+  set_fact:
+    final_patroni_unit: "{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}"
+  when: 
+    - existing_patroni_unit.stdout is defined
+    - existing_patroni_unit.stdout != "none"
+    - final_patroni_unit is not defined
+
+- name: Check if Patroni binary exists
+  become: yes
+  shell: |
+    command -v patroni || which patroni || echo "not found"
+  register: patroni_binary_check
+  changed_when: false
+  failed_when: false
+  when: existing_patroni_unit.stdout == "none"
+
+- name: Find Patroni binary path
+  become: yes
+  shell: |
+    for path in /usr/local/bin/patroni /usr/bin/patroni /opt/patroni/bin/patroni $(which patroni 2>/dev/null); do
+      if [ -f "$path" ] && [ -x "$path" ]; then
+        echo "$path"
+        exit 0
+      fi
+    done
+    echo "not found"
+  register: patroni_binary_path_result
+  changed_when: false
+  failed_when: false
+  when: existing_patroni_unit.stdout == "none"
+
+- name: Set Patroni binary path for service file
+  set_fact:
+    service_patroni_binary: "{{ patroni_binary_path_result.stdout }}"
+  when: 
+    - existing_patroni_unit.stdout == "none"
+    - patroni_binary_path_result.stdout is defined
+    - patroni_binary_path_result.stdout != "not found"
+
+- name: Create Patroni service file if it doesn't exist
+  become: yes
+  copy:
+    dest: "/etc/systemd/system/{{ patroni_unit_candidates[0] }}.service"
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Runners to orchestrate a high-availability PostgreSQL (Port {{ rebuild_postgresql_port }})
+      After=syslog.target network.target
+
+      [Service]
+      Type=notify
+      User=postgres
+      Group=postgres
+      ExecStart={{ service_patroni_binary | default('/usr/local/bin/patroni') }} {{ patroni_config_path }}
+      KillMode=process
+      TimeoutSec=30
+      Environment="PATRONI_CONFIG_PATH={{ patroni_config_path }}"
+      Environment="PATH=/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+  when: 
+    - existing_patroni_unit.stdout == "none"
+    - service_patroni_binary is defined
+    - patroni_config_path is defined
+
+- name: Reload systemd after creating service file
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when: 
+    - existing_patroni_unit.stdout == "none"
+    - service_patroni_binary is defined
+    - patroni_config_path is defined
+
+- name: Update existing_patroni_unit if service was created
+  set_fact:
+    existing_patroni_unit: {"stdout": "{{ patroni_unit_candidates[0] }}"}
+  when: 
+    - existing_patroni_unit.stdout == "none"
+    - service_patroni_binary is defined
+    - patroni_config_path is defined
+
+- name: Re-check registered service after creation
+  become: yes
+  shell: |
+    if systemctl list-unit-files | grep -q "{{ patroni_unit_candidates[0] }}"; then
+      echo "{{ patroni_unit_candidates[0] }}"
+    elif systemctl list-unit-files | grep -q "{{ patroni_unit_candidates[1] }}"; then
+      echo "{{ patroni_unit_candidates[1] }}"
+    else
+      echo "{{ patroni_unit_candidates[0] }}"
+    fi
+  register: registered_patroni_unit_after_creation
+  changed_when: false
+  failed_when: false
+  when: 
+    - service_patroni_binary is defined
+    - patroni_config_path is defined
+
+- name: Update final_patroni_unit if service was created
+  set_fact:
+    final_patroni_unit: "{{ registered_patroni_unit_after_creation.stdout | default(patroni_unit_candidates[0]) }}"
+  when: 
+    - service_patroni_binary is defined
+    - registered_patroni_unit_after_creation is defined
+
+- name: Fail if no Patroni service found and cannot create one
+  fail:
+    msg: |
+      No Patroni service found and cannot create one. Checked for service files:
+      - /etc/systemd/system/{{ patroni_unit_candidates[0] }}.service
+      - /etc/systemd/system/{{ patroni_unit_candidates[1] }}.service
+      - /usr/lib/systemd/system/{{ patroni_unit_candidates[0] }}.service
+      - /usr/lib/systemd/system/{{ patroni_unit_candidates[1] }}.service
+      
+      Patroni binary: {{ patroni_binary_path_result.stdout | default('not found') }}
+      Patroni config: {{ patroni_config_path | default('not defined') }}
+      
+      Please ensure:
+      1. Patroni is installed
+      2. Patroni config file exists at {{ patroni_config_path }}
+      3. Or run initial cluster setup to create the service
+  when: 
+    - existing_patroni_unit.stdout == "none"
+    - (patroni_binary_path_result.stdout == "not found" or patroni_config_path is not defined)
+
+- name: Start Patroni service (will trigger reinit from primary)
+  become: yes
+  systemd:
+    name: "{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}"
+    state: started
+    daemon_reload: yes
+  register: patroni_start_result
+  failed_when: false
+  when: final_patroni_unit is defined or existing_patroni_unit.stdout is defined
+
+- name: Get Patroni service status and logs if start failed
+  become: yes
+  shell: |
+    echo "=== Service Status ==="
+    systemctl status "{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}" --no-pager -l 2>&1 || echo "Status unavailable"
+    echo ""
+    echo "=== Recent Logs (last 50 lines) ==="
+    journalctl -u "{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}" -n 50 --no-pager 2>&1 || echo "Logs unavailable"
+  register: patroni_start_failure_logs
+  changed_when: false
+  failed_when: false
+  when: 
+    - patroni_start_result is defined
+    - (patroni_start_result.failed is defined and patroni_start_result.failed) or (patroni_start_result.msg is defined and 'failed' in patroni_start_result.msg | lower)
+
+- name: Display Patroni start failure logs
+  debug:
+    var: patroni_start_failure_logs.stdout_lines
+  when: patroni_start_failure_logs is defined
+
+- name: Verify Patroni start succeeded
+  assert:
+    that:
+      - patroni_start_result is defined
+      - patroni_start_result.failed is not defined or patroni_start_result.failed == false
+    fail_msg: |
+      Failed to start Patroni service '{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}' on the target node.
+      Error: {{ patroni_start_result.msg | default('Unknown error') }}
+      
+      Please check the service status and logs displayed above for details.
+      Common issues:
+      - Patroni config file invalid or missing required fields
+      - Cannot connect to etcd/DCS
+      - Data directory permissions incorrect
+      - PostgreSQL binaries not found in PATH
+      - Port already in use
+  when: patroni_start_result is defined
+
+- name: Wait for Patroni service to be active
+  become: yes
+  systemd:
+    name: "{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}"
+  register: patroni_service_status
+  until: patroni_service_status.status.ActiveState == "active"
+  retries: 30
+  delay: 2
+  failed_when: false
+  changed_when: false
+  when: final_patroni_unit is defined or existing_patroni_unit.stdout is defined
+
+- name: Set active service name for diagnostics
+  set_fact:
+    active_patroni_unit: "{{ final_patroni_unit | default(existing_patroni_unit.stdout) }}"
+  when: final_patroni_unit is defined or existing_patroni_unit.stdout is defined
+
+- name: Check Patroni service status
+  become: yes
+  shell: |
+    systemctl status "{{ active_patroni_unit | default(final_patroni_unit | default(existing_patroni_unit.stdout)) }}" --no-pager 2>&1 || \
+    echo "Service status unavailable"
+  register: patroni_status_output
+  failed_when: false
+  changed_when: false
+  when: active_patroni_unit is defined or final_patroni_unit is defined or existing_patroni_unit.stdout is defined
+
+- name: Display Patroni service status
+  debug:
+    var: patroni_status_output.stdout_lines
+  when: patroni_status_output is defined
+
+- name: Check Patroni logs for errors
+  become: yes
+  shell: |
+    journalctl -u "{{ active_patroni_unit | default(final_patroni_unit | default(existing_patroni_unit.stdout)) }}" -n 30 --no-pager 2>&1 || \
+    echo "No logs available"
+  register: patroni_logs
+  failed_when: false
+  changed_when: false
+  when: active_patroni_unit is defined or final_patroni_unit is defined or existing_patroni_unit.stdout is defined
+
+- name: Display recent Patroni logs
+  debug:
+    var: patroni_logs.stdout_lines
+  when: patroni_logs is defined
+
+- name: Check if Patroni service is running before waiting for API
+  become: yes
+  shell: |
+    systemctl is-active "{{ active_patroni_unit | default(final_patroni_unit | default(existing_patroni_unit.stdout)) }}" 2>/dev/null || \
+    echo "inactive"
+  register: patroni_service_active
+  changed_when: false
+  failed_when: false
+  when: active_patroni_unit is defined or final_patroni_unit is defined or existing_patroni_unit.stdout is defined
+
+- name: Get detailed Patroni service status if not active
+  become: yes
+  shell: |
+    echo "=== Service Status ==="
+    systemctl status "{{ active_patroni_unit | default(final_patroni_unit | default(existing_patroni_unit.stdout)) }}" --no-pager -l 2>&1 || \
+    echo "Service not found"
+    echo ""
+    echo "=== Recent Logs (last 50 lines) ==="
+    journalctl -u "{{ active_patroni_unit | default(final_patroni_unit | default(existing_patroni_unit.stdout)) }}" -n 50 --no-pager 2>&1 || \
+    echo "No logs available"
+    echo ""
+    echo "=== Checking Patroni Config ==="
+    ls -la "{{ patroni_config_path }}" 2>&1 || echo "Config file not found: {{ patroni_config_path }}"
+    echo ""
+    echo "=== Checking Data Directory ==="
+    ls -la "{{ data_directory }}" 2>&1 || echo "Data directory not found: {{ data_directory }}"
+  register: patroni_diagnostics
+  changed_when: false
+  failed_when: false
+  when: >
+    (active_patroni_unit is defined or final_patroni_unit is defined or existing_patroni_unit.stdout is defined)
+    and patroni_service_active.stdout is defined
+    and 'inactive' in patroni_service_active.stdout
+
+- name: Display Patroni diagnostics
+  debug:
+    var: patroni_diagnostics.stdout_lines
+  when: patroni_diagnostics is defined
+
+- name: Fail if Patroni service is not active
+  fail:
+    msg: |
+      Patroni service is not active. Service status: {{ patroni_service_active.stdout }}
+      
+      Please review the diagnostics above to identify the issue.
+      
+      Common issues and solutions:
+      1. Patroni config file missing or invalid
+         - Check: {{ patroni_config_path }}
+         - Solution: Ensure config file exists and is valid YAML
+      
+      2. Cannot connect to etcd/DCS
+         - Check: etcd connectivity and cluster scope
+         - Solution: Verify etcd is running and accessible
+      
+      3. Data directory permissions incorrect
+         - Check: {{ data_directory }} permissions (should be 0700, owned by postgres:postgres)
+         - Solution: Fix permissions: chown postgres:postgres "{{ data_directory }}" && chmod 0700 "{{ data_directory }}"
+      
+      4. PostgreSQL binaries not found
+         - Check: PostgreSQL installation and bin_dir in Patroni config
+         - Solution: Ensure PostgreSQL is installed and bin_dir is correct
+      
+      5. Service failed to start
+         - Check: systemctl status output above
+         - Solution: Review error messages in logs
+  when: patroni_service_active.stdout is defined and 'inactive' in patroni_service_active.stdout
+
+- name: Initialize patroni_health variable
+  set_fact:
+    patroni_health: {"status": -1}
+
+- name: Wait for Patroni REST API to be available (optional, will continue if unavailable)
+  uri:
+    url: "http://{{ node_ip }}:{{ rebuild_patroni_rest_port }}/health"
+    method: GET
+    status_code: 200
+  register: patroni_health
+  retries: 30
+  delay: 5
+  until: patroni_health.status == 200
+  failed_when: false
+  when: patroni_service_active.stdout == "active"
+
+- name: Warn if Patroni REST API is not available
+  debug:
+    msg: |
+      WARNING: Patroni REST API is not responding after 2.5 minutes.
+      Service status: {{ patroni_service_active.stdout }}
+      This might indicate:
+      - Patroni is still initializing (reinit can take several minutes)
+      - REST API port configuration mismatch
+      - Network/firewall issues
+      Continuing to check PostgreSQL directly...
+  when: patroni_health.status != 200
+
+- name: Wait for PostgreSQL listener
+  become: yes
+  wait_for:
+    host: "{{ wait_for_postgres_host }}"
+    port: "{{ rebuild_postgresql_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_postgres_timeout | default(300) }}"
+
+- name: Validate PostgreSQL readiness
+  become: yes
+  shell: >
+    sudo -u postgres pg_isready -h {{ wait_for_postgres_host }} -p {{ rebuild_postgresql_port }}
+  register: pg_isready_result
+  retries: "{{ pg_isready_retries | default(10) }}"
+  delay: "{{ pg_isready_delay | default(5) }}"
+  changed_when: false
+  until: pg_isready_result.rc == 0
+
+- name: Wait for replica to be in sync (if REST API is available)
+  uri:
+    url: "http://{{ node_ip }}:{{ rebuild_patroni_rest_port }}/replica"
+    method: GET
+    status_code: [200, 204]
+  register: replica_status
+  retries: 30
+  delay: 5
+  until: replica_status.status in [200, 204]
+  failed_when: false
+  changed_when: false
+  when: patroni_health.status == 200
+
+- name: Check replication lag (if API available)
+  when: 
+    - patroni_health.status == 200
+    - replica_status.status == 200
+    - replica_status.json.lag is defined
+  assert:
+    that:
+      - replica_status.json.lag | int < (max_replication_lag | default(60))
+    fail_msg: "Replication lag too high after rebuild: {{ replica_status.json.lag }}s"
+    success_msg: "Replica is in sync with lag: {{ replica_status.json.lag | default(0) }}s"
+
+- name: Warn if replica status cannot be checked via API
+  debug:
+    msg: "Skipping replica status check via REST API (API unavailable). PostgreSQL is ready and accepting connections."
+  when: patroni_health.status != 200
+
+- name: Restart PostgreSQL exporter services
+  when: restart_exporters | default(true)
+  become: yes
+  block:
+    - name: Restart exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ postgres_exporter_units }}"
+      register: postgres_exporter_restart_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter restart outcome
+      debug:
+        msg: "postgres_exporter restart attempted on units: {{ postgres_exporter_units }}"
+
+- name: Restart node exporter services
+  when: restart_node_exporter | default(false)
+  become: yes
+  block:
+    - name: Restart node exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ node_exporter_units }}"
+      register: node_exporter_restart_results
+      failed_when: false
+      changed_when: false
+    - name: Report node exporter restart outcome
+      debug:
+        msg: "node_exporter restart attempted on units: {{ node_exporter_units }}"
+
+- name: Display rebuild summary
+  debug:
+    msg: >-
+      Replica rebuild complete for port {{ rebuild_postgresql_port }}. PostgreSQL responded to pg_isready with
+      "{{ pg_isready_result.stdout | default('') }}". Replication lag: {{ replica_status.json.lag | default('N/A') }}s.
+

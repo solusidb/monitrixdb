@@ -1,0 +1,42 @@
+---
+- name: restart node_exporter
+  become: yes
+  systemd:
+    name: node_exporter
+    state: restarted
+  ignore_errors: yes
+  when: ansible_system != 'Darwin'
+
+- name: restart pgbouncer
+  become: yes
+  systemd:
+    name: pgbouncer
+    state: restarted
+  when: ansible_system != 'Darwin'
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

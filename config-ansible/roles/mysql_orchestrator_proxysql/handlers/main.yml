@@ -1,0 +1,12 @@
+---
+- name: Restart ProxySQL
+  become: yes
+  service:
+    name: proxysql
+    state: restarted
+
+- name: Restart Orchestrator
+  become: yes
+  service:
+    name: orchestrator
+    state: restarted

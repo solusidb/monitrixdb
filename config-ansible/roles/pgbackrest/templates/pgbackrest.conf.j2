@@ -1,0 +1,73 @@
+[global]
+log-path=/var/log/pgbackrest
+repo1-retention-full={{ retention_full | default(7) }}
+repo1-retention-diff={{ retention_diff | default(2) }}
+repo1-retention-archive={{ retention_archive | default(14) }}
+repo1-retention-full-type={{ retention_full_type | default('count') }}
+{% if repo_spool_dir is defined %}
+spool-path={{ repo_spool_dir }}
+{% endif %}
+{% if repo_managed_user is defined %}
+repo1-host-user={{ repo_managed_user }}
+{% endif %}
+{% if backup_storage_type == 's3' %}
+repo1-s3-endpoint={{ backup_s3_endpoint }}
+repo1-s3-key={{ backup_aws_access_key }}
+repo1-s3-key-secret={{ backup_aws_secret_key }}
+repo1-s3-bucket={{ backup_bucket }}
+repo1-s3-region={{ backup_region }}
+repo1-path=/pgbackrest/{{ cluster_name }}
+{% elif backup_storage_type == 'gcs' %}
+repo1-gcs-bucket={{ backup_bucket }}
+repo1-gcs-key-file=/etc/pgbackrest.d/gcs-key.json
+repo1-path=/pgbackrest/{{ cluster_name }}
+{% elif backup_storage_type == 'local' %}
+repo1-path=/var/lib/pgbackrest
+{% endif %}
+{% if repo1_compress_type is defined %}
+repo1-compress-type={{ repo1_compress_type }}
+{% endif %}
+
+{% if enable_encryption is defined and enable_encryption %}
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass={{ encryption_passphrase }}
+{% endif %}
+
+[{{ cluster_name }}]
+pg1-path={{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}
+pg1-port={{ postgresql_port | default(5432) }}
+
+archive-async=y
+archive-push-queue-max=1GB
+archive-get-queue-max=1GB
+
+{% if is_primary|default(false) %}
+archive-mode=y
+{% endif %}
+
+process-max=4
+compress-type={{ compress_type | default('lz4') }}
+delta=y
+
+{% if additional_pgbackrest_conf is defined %}
+{% for line in additional_pgbackrest_conf %}
+{{ line }}
+{% endfor %}
+{% endif %}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

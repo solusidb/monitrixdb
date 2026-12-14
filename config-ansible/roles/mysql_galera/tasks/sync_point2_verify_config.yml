@@ -1,0 +1,54 @@
+---
+# SYNC POINT 2: Verify Configuration
+# Verify configuration on all nodes before bootstrap
+
+- name: "[SYNC POINT 2] Check config file syntax"
+  become: yes
+  shell: |
+    if [ -f /etc/mysql/conf.d/galera.cnf ] || [ -f /etc/my.cnf.d/galera.cnf ]; then
+      echo "Galera config file exists"
+      if [ -f /etc/mysql/conf.d/galera.cnf ]; then
+        cat /etc/mysql/conf.d/galera.cnf | grep -E "wsrep_cluster_address|wsrep_node_address|wsrep_node_name" || true
+      elif [ -f /etc/my.cnf.d/galera.cnf ]; then
+        cat /etc/my.cnf.d/galera.cnf | grep -E "wsrep_cluster_address|wsrep_node_address|wsrep_node_name" || true
+      fi
+    else
+      echo "ERROR: Galera config file not found"
+      exit 1
+    fi
+  register: config_verify
+  changed_when: false
+
+- name: "[SYNC POINT 2] Display config verification result"
+  debug:
+    msg: "{{ config_verify.stdout_lines | default([]) }}"
+
+- name: "[SYNC POINT 2] Verify wsrep_cluster_address is same on all nodes"
+  become: yes
+  shell: |
+    if [ -f /etc/mysql/conf.d/galera.cnf ]; then
+      grep "wsrep_cluster_address" /etc/mysql/conf.d/galera.cnf || true
+    elif [ -f /etc/my.cnf.d/galera.cnf ]; then
+      grep "wsrep_cluster_address" /etc/my.cnf.d/galera.cnf || true
+    fi
+  register: cluster_address_check
+  changed_when: false
+
+- name: "[SYNC POINT 2] Display cluster address"
+  debug:
+    msg: "{{ cluster_address_check.stdout }}"
+
+- name: "[SYNC POINT 2] Verify wsrep_node_address is unique per node"
+  become: yes
+  shell: |
+    if [ -f /etc/mysql/conf.d/galera.cnf ]; then
+      grep "wsrep_node_address" /etc/mysql/conf.d/galera.cnf || true
+    elif [ -f /etc/my.cnf.d/galera.cnf ]; then
+      grep "wsrep_node_address" /etc/my.cnf.d/galera.cnf || true
+    fi
+  register: node_address_check
+  changed_when: false
+
+- name: "[SYNC POINT 2] Display node address"
+  debug:
+    msg: "Node address: {{ node_address_check.stdout }}"

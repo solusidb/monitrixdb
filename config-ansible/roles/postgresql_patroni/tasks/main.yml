@@ -1,0 +1,4362 @@
+---
+# PostgreSQL Patroni Role
+# This role installs PostgreSQL, Patroni, and configures high availability setup
+
+- name: Ensure temporary directories exist and are writable
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "1777"
+    owner: root
+    group: root
+  loop:
+    - /tmp
+    - /var/tmp
+    - /opt/tmp
+  ignore_errors: yes
+
+- name: Determine OS family
+  set_fact:
+    os_family: "{{ ansible_os_family | lower }}"
+
+# Docker/LXD lab nodes often have no default route → ansible_default_ipv4 is undefined.
+# Synthesize it so Patroni/etcd templates and later tasks can advertise a real IP.
+- name: Resolve node IPv4 when ansible_default_ipv4 is missing
+  when: (ansible_default_ipv4 | default({}))['address'] | default('') | length == 0
+  set_fact:
+    ansible_default_ipv4:
+      address: "{{ __resolved_node_ip }}"
+  vars:
+    __ip_candidates:
+      - "{{ inventory_hostname | default('') }}"
+      - "{{ ansible_host | default('') }}"
+      - "{{ (ansible_all_ipv4_addresses | default([]) | reject('match', '^127\\.') | list | first) | default('') }}"
+    __resolved_node_ip: >-
+      {{
+        __ip_candidates
+        | select('match', '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$')
+        | list
+        | first
+        | default('127.0.0.1')
+      }}
+
+- name: Show resolved node IPv4 for Patroni
+  debug:
+    msg: "ansible_default_ipv4.address={{ ansible_default_ipv4.address | default('MISSING') }}"
+
+# ============================================
+# COMPREHENSIVE OS & ENVIRONMENT DETECTION
+# This section detects target node characteristics
+# and sets facts for adaptive installation
+# ============================================
+
+- name: Detect comprehensive OS information
+  become: yes
+  shell: |
+    # Gather comprehensive OS info
+    if [ -f /etc/os-release ]; then
+      . /etc/os-release
+      echo "OS_ID=$ID"
+      echo "OS_VERSION_ID=$VERSION_ID"
+      echo "OS_CODENAME=${VERSION_CODENAME:-unknown}"
+      echo "OS_NAME=$NAME"
+      echo "OS_PRETTY_NAME=$PRETTY_NAME"
+    else
+      echo "OS_ID=unknown"
+      echo "OS_VERSION_ID=unknown"
+      echo "OS_CODENAME=unknown"
+      echo "OS_NAME=unknown"
+      echo "OS_PRETTY_NAME=unknown"
+    fi
+    
+    # Python version detection
+    if command -v python3 >/dev/null 2>&1; then
+      PYTHON_VERSION=$(python3 --version 2>&1 | grep -oP '\d+\.\d+' | head -1)
+      PYTHON_MAJOR=$(echo "$PYTHON_VERSION" | cut -d. -f1)
+      PYTHON_MINOR=$(echo "$PYTHON_VERSION" | cut -d. -f2)
+      echo "PYTHON_VERSION=$PYTHON_VERSION"
+      echo "PYTHON_MAJOR=$PYTHON_MAJOR"
+      echo "PYTHON_MINOR=$PYTHON_MINOR"
+      # PEP 668 check (Python 3.11+)
+      if [ "$PYTHON_MAJOR" -ge 3 ] && [ "$PYTHON_MINOR" -ge 11 ]; then
+        echo "PEP668_ACTIVE=yes"
+      else
+        echo "PEP668_ACTIVE=no"
+      fi
+    else
+      echo "PYTHON_VERSION=none"
+      echo "PYTHON_MAJOR=0"
+      echo "PYTHON_MINOR=0"
+      echo "PEP668_ACTIVE=no"
+    fi
+    
+    # Architecture detection
+    echo "ARCH=$(uname -m)"
+  register: os_detection_raw
+  changed_when: false
+  failed_when: false
+
+- name: Parse OS detection results
+  set_fact:
+    detected_os_id: "{{ os_detection_raw.stdout_lines | select('match', '^OS_ID=') | first | default('OS_ID=unknown') | regex_replace('^OS_ID=', '') }}"
+    detected_os_version: "{{ os_detection_raw.stdout_lines | select('match', '^OS_VERSION_ID=') | first | default('OS_VERSION_ID=unknown') | regex_replace('^OS_VERSION_ID=', '') }}"
+    detected_os_codename: "{{ os_detection_raw.stdout_lines | select('match', '^OS_CODENAME=') | first | default('OS_CODENAME=unknown') | regex_replace('^OS_CODENAME=', '') }}"
+    detected_python_version: "{{ os_detection_raw.stdout_lines | select('match', '^PYTHON_VERSION=') | first | default('PYTHON_VERSION=3.10') | regex_replace('^PYTHON_VERSION=', '') }}"
+    detected_python_minor: "{{ os_detection_raw.stdout_lines | select('match', '^PYTHON_MINOR=') | first | default('PYTHON_MINOR=10') | regex_replace('^PYTHON_MINOR=', '') | int }}"
+    pep668_active: "{{ (os_detection_raw.stdout_lines | select('match', '^PEP668_ACTIVE=') | first | default('PEP668_ACTIVE=no') | regex_replace('^PEP668_ACTIVE=', '')) == 'yes' }}"
+    detected_arch: "{{ os_detection_raw.stdout_lines | select('match', '^ARCH=') | first | default('ARCH=x86_64') | regex_replace('^ARCH=', '') }}"
+
+- name: Set OS compatibility flags
+  set_fact:
+    # Ubuntu version flags
+    is_ubuntu: "{{ detected_os_id == 'ubuntu' }}"
+    is_ubuntu_lts: "{{ detected_os_id == 'ubuntu' and detected_os_codename in ['focal', 'jammy', 'noble'] }}"
+    is_ubuntu_new: "{{ detected_os_id == 'ubuntu' and detected_os_codename in ['questing', 'plucky', 'oracular', 'mantic'] }}"
+    # Debian version flags
+    is_debian: "{{ detected_os_id == 'debian' }}"
+    is_debian_stable: "{{ detected_os_id == 'debian' and detected_os_codename in ['bullseye', 'bookworm'] }}"
+    is_debian_new: "{{ detected_os_id == 'debian' and detected_os_codename in ['trixie', 'forky', 'sid'] }}"
+    # RHEL-family flags
+    is_rhel_family: "{{ detected_os_id in ['rhel', 'centos', 'rocky', 'almalinux', 'fedora'] }}"
+    is_rhel_8_plus: "{{ detected_os_id in ['rhel', 'centos', 'rocky', 'almalinux'] and (detected_os_version | regex_replace('\\..*', '') | int) >= 8 }}"
+    # Package manager capabilities
+    use_apt: "{{ detected_os_id in ['ubuntu', 'debian'] }}"
+    use_dnf: "{{ detected_os_id in ['fedora'] or (detected_os_id in ['rhel', 'centos', 'rocky', 'almalinux'] and (detected_os_version | regex_replace('\\..*', '') | int) >= 8) }}"
+    use_yum: "{{ detected_os_id in ['rhel', 'centos'] and (detected_os_version | regex_replace('\\..*', '') | int) < 8 }}"
+    # Repository compatibility
+    pgdg_supported: "{{ (detected_os_id == 'ubuntu' and detected_os_codename in ['focal', 'jammy', 'noble']) or (detected_os_id == 'debian' and detected_os_codename in ['bullseye', 'bookworm']) }}"
+    use_native_packages: "{{ (detected_os_id == 'ubuntu' and detected_os_codename in ['questing', 'plucky', 'oracular', 'mantic']) or (detected_os_id == 'debian' and detected_os_codename in ['trixie', 'forky', 'sid']) }}"
+    # Python/pip flags
+    pip_needs_break_system: "{{ pep668_active }}"
+
+- name: Map codename to PGDG supported version (for non-LTS Ubuntu/Debian)
+  set_fact:
+    pgdg_codename_map:
+      # Ubuntu non-LTS -> LTS mapping
+      questing: "noble"
+      plucky: "noble"
+      oracular: "noble"
+      mantic: "jammy"
+      lunar: "jammy"
+      kinetic: "jammy"
+      # Debian testing -> stable mapping
+      trixie: "bookworm"
+      forky: "bookworm"
+      sid: "bookworm"
+    pgdg_fallback_codename: "{{ {'questing': 'noble', 'plucky': 'noble', 'oracular': 'noble', 'mantic': 'jammy', 'trixie': 'bookworm', 'forky': 'bookworm', 'sid': 'bookworm'}.get(detected_os_codename, detected_os_codename) }}"
+
+- name: Display detected OS environment
+  debug:
+    msg: |
+      ╔══════════════════════════════════════════════════════════════════╗
+      ║                    TARGET NODE ENVIRONMENT                       ║
+      ╠══════════════════════════════════════════════════════════════════╣
+      ║ OS:              {{ detected_os_id }} {{ detected_os_version }} ({{ detected_os_codename }})
+      ║ Architecture:    {{ detected_arch }}
+      ║ Python:          {{ detected_python_version }}
+      ║ PEP 668 Active:  {{ 'Yes (pip needs --break-system-packages)' if pep668_active else 'No' }}
+      ╠══════════════════════════════════════════════════════════════════╣
+      ║ PGDG Supported:  {{ 'Yes' if pgdg_supported else 'No (will use native packages)' }}
+      ║ Version choice: {{ 'PGDG first (postgresql_version independent of OS)' if (postgresql_prefer_pgdg | default(true)) else 'Native only (OS default version)' }}
+      ║ PostgreSQL ver: {{ postgresql_version | default('16') }} (set postgresql_version to override)
+      ║ Package Manager: {{ 'apt' if use_apt else ('dnf' if use_dnf else ('yum' if use_yum else 'other')) }}
+      ╚══════════════════════════════════════════════════════════════════╝
+
+# ============================================
+# CLEANUP EXISTING INSTALLATION (if requested)
+# ============================================
+# This section removes existing packages and data when force_clean_install is true
+# or when creating a new cluster (not importing existing data)
+# Supports: Debian/Ubuntu, RHEL/CentOS/Rocky/Alma, Fedora, SUSE/openSUSE, Arch Linux
+
+- name: Detect package manager
+  become: yes
+  shell: |
+    if command -v apt-get &> /dev/null; then
+      echo "apt"
+    elif command -v dnf &> /dev/null; then
+      echo "dnf"
+    elif command -v yum &> /dev/null; then
+      echo "yum"
+    elif command -v zypper &> /dev/null; then
+      echo "zypper"
+    elif command -v pacman &> /dev/null; then
+      echo "pacman"
+    elif command -v apk &> /dev/null; then
+      echo "apk"
+    else
+      echo "unknown"
+    fi
+  register: pkg_manager
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Check for existing installations (cross-platform)
+  become: yes
+  shell: |
+    echo "=== Checking existing installations ==="
+    FOUND=""
+    PKG_MGR="{{ pkg_manager.stdout | default('unknown') }}"
+    
+    # Function to check if package is installed
+    check_pkg() {
+      local pkg_name="$1"
+      case "$PKG_MGR" in
+        apt)
+          dpkg -l 2>/dev/null | grep -qE "^ii\s+$pkg_name" && return 0
+          ;;
+        dnf|yum)
+          rpm -qa 2>/dev/null | grep -q "$pkg_name" && return 0
+          ;;
+        zypper)
+          rpm -qa 2>/dev/null | grep -q "$pkg_name" && return 0
+          ;;
+        pacman)
+          pacman -Qs "$pkg_name" &>/dev/null && return 0
+          ;;
+        apk)
+          apk info 2>/dev/null | grep -q "$pkg_name" && return 0
+          ;;
+      esac
+      return 1
+    }
+    
+    # Check PostgreSQL (various package names across distros)
+    if check_pkg "postgresql" || check_pkg "postgresql-server" || \
+       command -v psql &> /dev/null || \
+       systemctl list-unit-files 2>/dev/null | grep -qE "postgresql"; then
+      echo "postgresql=installed"
+      FOUND="${FOUND}postgresql,"
+    fi
+    
+    # Check Patroni
+    if command -v patroni &> /dev/null || \
+       pip3 show patroni &> /dev/null 2>&1 || \
+       python3 -c "import patroni" &> /dev/null 2>&1 || \
+       systemctl list-unit-files 2>/dev/null | grep -q "patroni"; then
+      echo "patroni=installed"
+      FOUND="${FOUND}patroni,"
+    fi
+    
+    # Check etcd
+    if command -v etcd &> /dev/null || \
+       check_pkg "etcd" || \
+       systemctl list-unit-files 2>/dev/null | grep -q "etcd"; then
+      echo "etcd=installed"
+      FOUND="${FOUND}etcd,"
+    fi
+    
+    # Check HAProxy
+    if command -v haproxy &> /dev/null || \
+       check_pkg "haproxy" || \
+       systemctl list-unit-files 2>/dev/null | grep -q "haproxy"; then
+      echo "haproxy=installed"
+      FOUND="${FOUND}haproxy,"
+    fi
+    
+    # Check PgBouncer
+    if command -v pgbouncer &> /dev/null || \
+       check_pkg "pgbouncer" || \
+       systemctl list-unit-files 2>/dev/null | grep -q "pgbouncer"; then
+      echo "pgbouncer=installed"
+      FOUND="${FOUND}pgbouncer,"
+    fi
+    
+    # Check Exporters
+    if command -v node_exporter &> /dev/null || \
+       command -v postgres_exporter &> /dev/null || \
+       systemctl list-unit-files 2>/dev/null | grep -qE "(node_exporter|postgres_exporter|prometheus)"; then
+      echo "exporters=installed"
+      FOUND="${FOUND}exporters,"
+    fi
+    
+    if [ -n "$FOUND" ]; then
+      echo "found=${FOUND}"
+      echo "pkg_manager=${PKG_MGR}"
+    else
+      echo "found=none"
+    fi
+  register: existing_installations
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Display existing installations
+  debug:
+    msg: "{{ existing_installations.stdout_lines | default(['No installations found']) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - existing_installations.stdout is defined
+
+- name: Stop all services before cleanup (cross-platform)
+  become: yes
+  shell: |
+    echo "Stopping all related services..."
+    
+    # Stop using systemctl (most modern Linux distros)
+    if command -v systemctl &> /dev/null; then
+      # Stop Patroni first (it manages PostgreSQL)
+      systemctl stop patroni 2>/dev/null || true
+      systemctl stop patroni-{{ postgresql_port | default(5432) }} 2>/dev/null || true
+      systemctl stop 'patroni@*' 2>/dev/null || true
+      
+      # Stop PostgreSQL (various service names)
+      systemctl stop postgresql 2>/dev/null || true
+      systemctl stop postgresql-{{ postgresql_version | default('14') }} 2>/dev/null || true
+      systemctl stop postgresql@{{ postgresql_version | default('14') }}-main 2>/dev/null || true
+      systemctl stop 'postgresql@*' 2>/dev/null || true
+      systemctl stop 'postgresql-*' 2>/dev/null || true
+      
+      # Stop etcd
+      systemctl stop etcd 2>/dev/null || true
+      
+      # Stop HAProxy
+      systemctl stop haproxy 2>/dev/null || true
+      
+      # Stop PgBouncer
+      systemctl stop pgbouncer 2>/dev/null || true
+      
+      # Stop Exporters
+      systemctl stop node_exporter 2>/dev/null || true
+      systemctl stop prometheus-node-exporter 2>/dev/null || true
+      systemctl stop postgres_exporter 2>/dev/null || true
+      systemctl stop prometheus-postgres-exporter 2>/dev/null || true
+    fi
+    
+    # Fallback: try service command (older systems)
+    if command -v service &> /dev/null; then
+      service patroni stop 2>/dev/null || true
+      service postgresql stop 2>/dev/null || true
+      service etcd stop 2>/dev/null || true
+      service haproxy stop 2>/dev/null || true
+      service pgbouncer stop 2>/dev/null || true
+    fi
+    
+    # Fallback: try rc-service (Alpine/OpenRC)
+    if command -v rc-service &> /dev/null; then
+      rc-service patroni stop 2>/dev/null || true
+      rc-service postgresql stop 2>/dev/null || true
+      rc-service etcd stop 2>/dev/null || true
+      rc-service haproxy stop 2>/dev/null || true
+      rc-service pgbouncer stop 2>/dev/null || true
+    fi
+    
+    # Kill any remaining postgres processes (be careful not to kill ourselves)
+    # Use pgrep/pkill with specific process names, not patterns that match shell scripts
+    if id postgres &>/dev/null; then
+      pkill -9 -u postgres 2>/dev/null || true
+    fi
+    
+    # Kill patroni daemon specifically (not shell scripts containing "patroni")
+    pgrep -x "patroni" &>/dev/null && pkill -9 -x "patroni" 2>/dev/null || true
+    
+    # Kill etcd daemon specifically
+    pgrep -x "etcd" &>/dev/null && pkill -9 -x "etcd" 2>/dev/null || true
+    
+    sleep 2
+    echo "Services stopped"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - force_clean_install | default(false) or not (import_existing | default(false))
+    - existing_installations.stdout is defined
+    - "'found=' in existing_installations.stdout"
+    - "'found=none' not in existing_installations.stdout"
+  changed_when: true
+
+- name: Clean etcd Patroni namespace before fresh install (run on first node only)
+  become: yes
+  shell: |
+    CLUSTER_NAME="{{ cluster_name }}"
+    ETCD_ENDPOINT="http://127.0.0.1:2379"
+    
+    echo "=== Aggressive etcd cleanup for fresh install ==="
+    echo "Current cluster name: $CLUSTER_NAME"
+    
+    if command -v etcdctl &> /dev/null; then
+      export ETCDCTL_API=3
+      
+      # Delete the entire Patroni namespace for the current cluster
+      echo "Cleaning namespace for current cluster: $CLUSTER_NAME"
+      etcdctl --endpoints="$ETCD_ENDPOINT" del "/patroni/${CLUSTER_NAME}" --prefix 2>/dev/null || true
+      
+      # Also clean ALL patroni namespaces (for any residual old clusters)
+      # This prevents system ID mismatch errors from old deployments
+      echo "Listing all patroni namespaces..."
+      ALL_CLUSTERS=$(etcdctl --endpoints="$ETCD_ENDPOINT" get "/patroni/" --prefix --keys-only 2>/dev/null | grep -oP '/patroni/[^/]+' | sort -u || true)
+      
+      if [ -n "$ALL_CLUSTERS" ]; then
+        echo "Found patroni namespaces:"
+        echo "$ALL_CLUSTERS"
+        
+        # Clean all patroni namespaces
+        for ns in $ALL_CLUSTERS; do
+          echo "Cleaning namespace: $ns"
+          etcdctl --endpoints="$ETCD_ENDPOINT" del "${ns}" --prefix 2>/dev/null || true
+        done
+      else
+        echo "No existing patroni namespaces found"
+      fi
+      
+      echo "=== etcd cleanup completed ==="
+    else
+      echo "etcdctl not available yet, will clean later"
+    fi
+  run_once: true
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - force_clean_install | default(false) or not (import_existing | default(false))
+    - existing_installations.stdout is defined
+    - "'etcd=installed' in existing_installations.stdout"
+  changed_when: true
+  ignore_errors: yes
+
+- name: Remove existing packages (Debian/Ubuntu - apt)
+  become: yes
+  apt:
+    name:
+      - "postgresql-{{ postgresql_version | default('14') }}"
+      - "postgresql-client-{{ postgresql_version | default('14') }}"
+      - "postgresql-contrib-{{ postgresql_version | default('14') }}"
+      - postgresql-common
+      - haproxy
+      - pgbouncer
+      - etcd
+      - etcd-server
+      - etcd-client
+      - prometheus-node-exporter
+      - prometheus-postgres-exporter
+    state: absent
+    purge: yes
+    autoremove: yes
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - pkg_manager.stdout | default('') == "apt"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  ignore_errors: yes
+
+- name: Remove existing packages (RHEL/CentOS/Rocky/Alma - yum)
+  become: yes
+  yum:
+    name:
+      - "postgresql{{ postgresql_version | default('14') }}"
+      - "postgresql{{ postgresql_version | default('14') }}-server"
+      - "postgresql{{ postgresql_version | default('14') }}-contrib"
+      - postgresql
+      - postgresql-server
+      - haproxy
+      - pgbouncer
+      - etcd
+      - golang-github-prometheus-node_exporter
+      - node_exporter
+      - postgres_exporter
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - pkg_manager.stdout | default('') == "yum"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  ignore_errors: yes
+
+- name: Remove existing packages (Fedora/RHEL8+/Rocky/Alma - dnf)
+  become: yes
+  dnf:
+    name:
+      - "postgresql{{ postgresql_version | default('14') }}"
+      - "postgresql{{ postgresql_version | default('14') }}-server"
+      - "postgresql{{ postgresql_version | default('14') }}-contrib"
+      - postgresql
+      - postgresql-server
+      - haproxy
+      - pgbouncer
+      - etcd
+      - golang-github-prometheus-node_exporter
+      - node_exporter
+      - postgres_exporter
+    state: absent
+    autoremove: yes
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - pkg_manager.stdout | default('') == "dnf"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  ignore_errors: yes
+
+- name: Remove existing packages (SUSE/openSUSE - zypper)
+  become: yes
+  community.general.zypper:
+    name:
+      - "postgresql{{ postgresql_version | default('14') }}"
+      - "postgresql{{ postgresql_version | default('14') }}-server"
+      - "postgresql{{ postgresql_version | default('14') }}-contrib"
+      - postgresql
+      - postgresql-server
+      - haproxy
+      - pgbouncer
+      - etcd
+      - golang-github-prometheus-node_exporter
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - pkg_manager.stdout | default('') == "zypper"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  ignore_errors: yes
+
+- name: Remove existing packages (Arch Linux - pacman)
+  become: yes
+  community.general.pacman:
+    name:
+      - postgresql
+      - postgresql-libs
+      - haproxy
+      - pgbouncer
+      - etcd
+      - prometheus-node-exporter
+      - prometheus-postgres-exporter
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - pkg_manager.stdout | default('') == "pacman"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  ignore_errors: yes
+
+- name: Remove existing packages (Alpine Linux - apk)
+  become: yes
+  community.general.apk:
+    name:
+      - "postgresql{{ postgresql_version | default('14') }}"
+      - postgresql
+      - postgresql-client
+      - haproxy
+      - pgbouncer
+      - etcd
+      - prometheus-node-exporter
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - pkg_manager.stdout | default('') == "apk"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  ignore_errors: yes
+
+- name: Check if pip3 is available
+  become: yes
+  shell: command -v pip3 >/dev/null 2>&1 && echo "yes" || echo "no"
+  register: pip3_available
+  changed_when: false
+  failed_when: false
+
+- name: Remove Patroni via pip (PEP 668 compatible)
+  become: yes
+  shell: |
+    # Never pip-uninstall when the Debian package owns patroni — that deletes
+    # dist-info and leaves a broken easy-install /usr/bin/patroni stub.
+    if dpkg -l patroni 2>/dev/null | awk '/^ii/ {found=1} END {exit !found}'; then
+      echo "Patroni owned by apt; skipping pip uninstall"
+      exit 0
+    fi
+    # Try pip uninstall with --break-system-packages for Python 3.11+
+    if pip3 uninstall -y patroni --break-system-packages 2>/dev/null; then
+      echo "Removed patroni via pip (with --break-system-packages)"
+    elif pip3 uninstall -y patroni 2>/dev/null; then
+      echo "Removed patroni via pip"
+    else
+      echo "Patroni not installed via pip or already removed"
+    fi
+    exit 0
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - force_clean_install | default(false)
+    - existing_installations.stdout is defined
+    - "'patroni=installed' in existing_installations.stdout"
+    - pip3_available.stdout | default('no') == 'yes'
+  ignore_errors: yes
+
+- name: Clean up data directories
+  become: yes
+  shell: |
+    echo "Cleaning up data directories..."
+    
+    # Backup and remove PostgreSQL data directory
+    PG_DATA="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    if [ -d "$PG_DATA" ]; then
+      BACKUP_DIR="${PG_DATA}.backup.$(date +%Y%m%d_%H%M%S)"
+      echo "Backing up PostgreSQL data to: $BACKUP_DIR"
+      mv "$PG_DATA" "$BACKUP_DIR" 2>/dev/null || rm -rf "$PG_DATA"
+    fi
+    
+    # Clean etcd data directory
+    if [ -d "/var/lib/etcd" ]; then
+      echo "Cleaning etcd data directory"
+      rm -rf /var/lib/etcd/default 2>/dev/null || true
+      rm -rf /var/lib/etcd/member 2>/dev/null || true
+    fi
+    
+    # Clean Patroni config
+    rm -f /etc/patroni/patroni.yml 2>/dev/null || true
+    
+    # Clean PgBouncer config
+    rm -f /etc/pgbouncer/pgbouncer.ini 2>/dev/null || true
+    rm -f /etc/pgbouncer/userlist.txt 2>/dev/null || true
+    
+    # Clean HAProxy config (but keep package config if not force)
+    # rm -f /etc/haproxy/haproxy.cfg 2>/dev/null || true
+    
+    # Clean systemd unit files for custom services
+    rm -f /etc/systemd/system/patroni.service 2>/dev/null || true
+    rm -f /etc/systemd/system/patroni-*.service 2>/dev/null || true
+    rm -f /etc/systemd/system/node_exporter.service 2>/dev/null || true
+    rm -f /etc/systemd/system/postgres_exporter.service 2>/dev/null || true
+    
+    # Reload systemd
+    systemctl daemon-reload 2>/dev/null || true
+    
+    echo "Cleanup completed"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - force_clean_install | default(false) or not (import_existing | default(false))
+    - existing_installations.stdout is defined
+    - "'found=none' not in existing_installations.stdout"
+  changed_when: true
+
+- name: Recreate required directories after cleanup
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/var/lib/postgresql", mode: "0755" }
+    - { path: "/var/run/postgresql", mode: "0755" }
+    - { path: "/etc/patroni", mode: "0755" }
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - force_clean_install | default(false) or not (import_existing | default(false))
+
+# ============================================
+# END CLEANUP SECTION
+# ============================================
+
+- name: Wait for dpkg lock to be available
+  become: yes
+  shell: |
+    timeout=300
+    elapsed=0
+    while [ $elapsed -lt $timeout ]; do
+      if ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock >/dev/null 2>&1; then
+        exit 0
+      fi
+      sleep 5
+      elapsed=$((elapsed + 5))
+    done
+    exit 1
+  when: 
+    - os_family == "debian"
+    - install_software | default(true)
+  ignore_errors: yes
+  register: dpkg_lock_wait
+  failed_when: false
+
+- name: Install PostgreSQL (Debian/Ubuntu)
+  when: 
+    - os_family == "debian"
+    - install_software | default(true)
+  become: yes
+  block:
+    # ============================================
+    # ADAPTIVE POSTGRESQL INSTALLATION
+    # Uses detection facts from earlier in the role
+    # ============================================
+    
+    - name: Display installation strategy
+      debug:
+        msg: |
+          PostgreSQL Installation Strategy:
+          - OS: {{ detected_os_id }} {{ detected_os_version }} ({{ detected_os_codename }})
+          - Requested version: {{ postgresql_version | default('16') }} (independent of OS when postgresql_prefer_pgdg=true)
+          - Strategy: {{ 'PGDG first (version choice)' if (postgresql_prefer_pgdg | default(true)) else 'Native packages only (OS default version)' }}
+
+    # Native packages only when user explicitly chose native (postgresql_prefer_pgdg=false); version = OS default
+    - name: Install PostgreSQL from native repositories (postgresql_prefer_pgdg=false)
+      apt:
+        name: 
+          - postgresql
+          - postgresql-contrib
+          - postgresql-client
+        state: present
+        update_cache: yes
+      when: use_apt and not (postgresql_prefer_pgdg | default(true))
+      register: postgresql_native_install
+      ignore_errors: yes
+
+    - name: Display native install result (user chose native, OS default version)
+      debug:
+        msg: "✅ PostgreSQL installed from native {{ detected_os_id }} repositories (OS default version; set postgresql_prefer_pgdg=true for version choice)"
+      when: 
+        - use_apt
+        - not (postgresql_prefer_pgdg | default(true))
+        - postgresql_native_install is defined
+        - postgresql_native_install is succeeded
+
+    - name: Set postgresql_version from native install (so paths match installed version)
+      become: yes
+      shell: psql --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1
+      register: native_installed_version
+      changed_when: false
+      failed_when: false
+      when: 
+        - use_apt
+        - not (postgresql_prefer_pgdg | default(true))
+        - postgresql_native_install is defined
+        - postgresql_native_install is succeeded
+
+    - name: Set postgresql_version to installed major when using native packages
+      set_fact:
+        postgresql_version: "{{ (native_installed_version.stdout | regex_replace('\\.[0-9]+$', '') | trim) or '16' }}"
+      when: 
+        - use_apt
+        - not (postgresql_prefer_pgdg | default(true))
+        - postgresql_native_install is defined
+        - postgresql_native_install is succeeded
+        - native_installed_version.stdout | length > 0
+
+    # PGDG path: use for all Debian/Ubuntu when user wants version choice (postgresql_prefer_pgdg=true, default)
+    - name: Set PGDG codename for repository (version-independent install)
+      set_fact:
+        pgdg_codename: "{{ pgdg_fallback_codename | default(detected_os_codename) }}"
+      when: use_apt and (postgresql_prefer_pgdg | default(true))
+
+    - name: Display PGDG codename mapping
+      debug:
+        msg: "PGDG Repository: codename '{{ pgdg_codename }}' (OS: {{ detected_os_codename }}) → install postgresql-{{ postgresql_version | default('16') }}"
+      when: use_apt and (postgresql_prefer_pgdg | default(true))
+
+    # PGDG Repository Setup (version-independent: works on all Debian/Ubuntu via codename mapping)
+    - name: Download PostgreSQL GPG key
+      get_url:
+        url: "https://www.postgresql.org/media/keys/ACCC4CF8.asc"
+        dest: /tmp/pgdg.asc
+        mode: '0644'
+      when: 
+        - use_apt
+        - use_vendor_repos | default(true)
+        - postgresql_prefer_pgdg | default(true)
+      ignore_errors: yes
+
+    - name: Install PostgreSQL GPG key (modern method)
+      shell: |
+        set +e
+        if [ -f /tmp/pgdg.asc ]; then
+          if command -v gpg >/dev/null 2>&1; then
+            gpg --dearmor < /tmp/pgdg.asc > /etc/apt/trusted.gpg.d/pgdg.gpg 2>/dev/null
+            chmod 644 /etc/apt/trusted.gpg.d/pgdg.gpg
+            echo "GPG key installed via gpg --dearmor"
+          elif command -v gpg2 >/dev/null 2>&1; then
+            gpg2 --dearmor < /tmp/pgdg.asc > /etc/apt/trusted.gpg.d/pgdg.gpg 2>/dev/null
+            chmod 644 /etc/apt/trusted.gpg.d/pgdg.gpg
+            echo "GPG key installed via gpg2 --dearmor"
+          else
+            # Copy directly as armored key (may work on some systems)
+            cp /tmp/pgdg.asc /etc/apt/trusted.gpg.d/pgdg.asc
+            chmod 644 /etc/apt/trusted.gpg.d/pgdg.asc
+            echo "GPG key installed as armored key"
+          fi
+          rm -f /tmp/pgdg.asc
+        fi
+        exit 0
+      when: 
+        - use_apt
+        - use_vendor_repos | default(true)
+        - postgresql_prefer_pgdg | default(true)
+      ignore_errors: yes
+      register: pgdg_key_install
+
+    - name: Remove any existing PGDG repository files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/sources.list.d/pgdg.list
+        - /etc/apt/sources.list.d/postgresql.list
+      when: 
+        - use_apt
+        - use_vendor_repos | default(true)
+        - postgresql_prefer_pgdg | default(true)
+      ignore_errors: yes
+
+    - name: Add PostgreSQL repository (vendor repository)
+      apt_repository:
+        repo: "deb [signed-by=/etc/apt/trusted.gpg.d/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt/ {{ pgdg_codename }}-pgdg main"
+        state: present
+        filename: pgdg
+        update_cache: yes
+      when: 
+        - use_apt
+        - use_vendor_repos | default(true)
+        - postgresql_prefer_pgdg | default(true)
+      ignore_errors: yes
+      register: pgdg_repo_add
+
+    - name: Update apt cache after adding PGDG repository
+      apt:
+        update_cache: yes
+      when: 
+        - use_vendor_repos | default(true)
+        - pgdg_repo_add is succeeded
+      ignore_errors: yes
+      register: pgdg_apt_update
+
+    - name: Check if postgresql available from default repos (fallback)
+      shell: |
+        apt-cache show postgresql 2>/dev/null | grep -q "Package:" && echo "yes" || echo "no"
+      register: pg_default_available
+      changed_when: false
+      failed_when: false
+      when: pgdg_apt_update is failed or pgdg_apt_update is skipped
+
+    - name: Remove problematic PGDG repo if default packages available
+      shell: |
+        set +e
+        if [ -f /etc/apt/sources.list.d/pgdg.list ]; then
+          rm -f /etc/apt/sources.list.d/pgdg.list
+          echo "Removed pgdg.list - will use Ubuntu default packages"
+        fi
+        rm -rf /var/lib/apt/lists/*pgdg* 2>/dev/null || true
+        apt-get update 2>&1 || true
+        exit 0
+      when:
+        - pgdg_apt_update is failed or pgdg_apt_update is skipped
+        - pg_default_available.stdout | default('no') == 'yes'
+      register: pgdg_repo_removed
+      ignore_errors: yes
+
+    - name: Set fact to use Ubuntu default PostgreSQL packages
+      set_fact:
+        use_ubuntu_default_postgresql: true
+      when:
+        - pgdg_repo_removed is defined
+        - pgdg_repo_removed.changed | default(false)
+
+    - name: Display PostgreSQL source decision
+      debug:
+        msg: "{{ 'Using Ubuntu default PostgreSQL packages (PGDG repo unavailable for this OS version)' if use_ubuntu_default_postgresql | default(false) else 'Using PostgreSQL PGDG repository' }}"
+
+    # Install full set from PGDG: server, client, contrib, common (version = postgresql_version)
+    - name: Install PostgreSQL from vendor repository (PGDG)
+      apt:
+        name:
+          - "postgresql-{{ postgresql_version | default('16') }}"
+          - "postgresql-client-{{ postgresql_version | default('16') }}"
+          - "postgresql-contrib-{{ postgresql_version | default('16') }}"
+          - postgresql-common
+        state: present
+        update_cache: yes
+      when:
+        - use_apt
+        - use_vendor_repos | default(true)
+        - postgresql_prefer_pgdg | default(true)
+        - not (use_ubuntu_default_postgresql | default(false))
+      register: postgresql_install_result
+      until: postgresql_install_result is succeeded
+      retries: 3
+      delay: 10
+      ignore_errors: yes
+
+    - name: Pin PostgreSQL version (apt-mark hold, only for installed packages)
+      become: yes
+      shell: |
+        set -e
+        VER="{{ postgresql_version | default('16') }}"
+        for pkg in postgresql-${VER} postgresql-client-${VER} postgresql-contrib-${VER}; do
+          if dpkg -s "$pkg" 2>/dev/null | grep -q "Status: install ok installed"; then
+            apt-mark hold "$pkg"
+          fi
+        done
+      args:
+        executable: /bin/bash
+      when:
+        - postgresql_pin_version | default(true) | bool
+        - postgresql_install_result is defined
+        - postgresql_install_result is succeeded
+      register: pg_hold_result
+      changed_when: pg_hold_result.rc == 0
+      failed_when: false
+
+    # If vendor install failed due to dependency issues, force remove PGDG repo and use native
+    - name: Force remove PGDG repo if vendor install failed (dependency issues)
+      shell: |
+        set +e
+        echo "Removing PGDG repository due to dependency incompatibility..."
+        # Remove ALL PGDG related files
+        rm -f /etc/apt/sources.list.d/pgdg*.list 2>/dev/null || true
+        rm -f /etc/apt/sources.list.d/postgresql*.list 2>/dev/null || true
+        # Remove from sources.list
+        sed -i '/postgresql/d' /etc/apt/sources.list 2>/dev/null || true
+        sed -i '/pgdg/d' /etc/apt/sources.list 2>/dev/null || true
+        # Remove GPG keys
+        rm -f /etc/apt/trusted.gpg.d/pgdg*.gpg 2>/dev/null || true
+        rm -f /etc/apt/trusted.gpg.d/pgdg*.asc 2>/dev/null || true
+        # Clean apt cache completely
+        rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+        mkdir -p /var/lib/apt/lists/partial
+        apt-get clean
+        # Update apt cache from native repos only
+        apt-get update
+        echo "PGDG repo removed, using native Ubuntu packages"
+        exit 0
+      when:
+        - postgresql_install_result is defined
+        - postgresql_install_result is failed
+      register: force_remove_pgdg
+      ignore_errors: yes
+
+    - name: Set fact to force use native PostgreSQL
+      set_fact:
+        use_ubuntu_default_postgresql: true
+      when:
+        - force_remove_pgdg is defined
+        - force_remove_pgdg.changed | default(false)
+
+    - name: Check available PostgreSQL version from native repos
+      shell: |
+        apt-cache policy postgresql | grep -E "Candidate:|Version:" | head -5
+      register: native_pg_version
+      changed_when: false
+      failed_when: false
+      when: use_ubuntu_default_postgresql | default(false)
+
+    - name: Display native PostgreSQL version
+      debug:
+        msg: "Native PostgreSQL available: {{ native_pg_version.stdout_lines | default(['unknown']) }}"
+      when: 
+        - use_ubuntu_default_postgresql | default(false)
+        - native_pg_version is defined
+
+    # When falling back to native packages, only allow if native repo has the SAME version as chosen in form
+    - name: Get native PostgreSQL major version number
+      set_fact:
+        native_pg_major: "{{ (native_pg_version.stdout | regex_findall('([0-9]+)') | first) | default('') }}"
+      when:
+        - use_ubuntu_default_postgresql | default(false)
+        - native_pg_version is defined
+        - native_pg_version.stdout is defined
+        - native_pg_version.stdout | length > 0
+
+    # Strategi agar tetap dapat versi yang diinginkan: PGDG → native (hanya jika versi sama) → source (download tar + compile).
+    # When native has same version as form: use native packages. Otherwise: install from source (tar + compile).
+    - name: Install PostgreSQL from distribution repository (fallback when native version matches form)
+      apt:
+        name: postgresql
+        state: present
+        update_cache: yes
+      when:
+        - (not (use_vendor_repos | default(true))) or (use_ubuntu_default_postgresql | default(false))
+        - native_pg_major is defined
+        - native_pg_major != ''
+        - native_pg_major == (postgresql_version | default('14') | string)
+      register: postgresql_install_fallback
+      until: postgresql_install_fallback is succeeded
+      retries: 5
+      delay: 10
+      ignore_errors: yes
+
+    # Kalo nggak ada di Ubuntu: ambil langsung dari PostgreSQL (download tar + compile).
+    # When PGDG failed and native doesn't have requested version: download from postgresql.org and compile.
+    - name: Debug - about to install PostgreSQL from source (native != requested)
+      debug:
+        msg: "Native repo has PG {{ native_pg_major | default('?') }}, requested {{ postgresql_version | default('14') }} → installing from PostgreSQL source (download + compile)"
+      when:
+        - use_ubuntu_default_postgresql | default(false)
+        - (native_pg_major is not defined) or (native_pg_major | default('') == '') or (native_pg_major != (postgresql_version | default('14') | string))
+
+    - name: Install PostgreSQL from source (requested version not in PGDG/native)
+      include_tasks: install_from_source.yml
+      when:
+        - use_ubuntu_default_postgresql | default(false)
+        - (native_pg_major is not defined) or (native_pg_major | default('') == '') or (native_pg_major != (postgresql_version | default('14') | string))
+
+    - name: Final check - Install PostgreSQL from native repos (last resort)
+      shell: |
+        set +e
+        # Ensure PGDG repo is completely gone
+        rm -f /etc/apt/sources.list.d/pgdg*.list 2>/dev/null || true
+        rm -f /etc/apt/sources.list.d/postgresql*.list 2>/dev/null || true
+        apt-get update
+        # Install postgresql from native Ubuntu repos
+        DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql postgresql-contrib
+        exit $?
+      when:
+        - postgresql_install_fallback is defined
+        - postgresql_install_fallback is failed
+      register: postgresql_final_install
+      ignore_errors: yes
+
+    # Verify PostgreSQL was installed successfully (any method)
+    - name: Verify PostgreSQL installation success
+      shell: |
+        if command -v psql >/dev/null 2>&1; then
+          PG_VERSION=$(psql --version 2>/dev/null | head -1 || echo "unknown")
+          echo "PostgreSQL installed: $PG_VERSION"
+          exit 0
+        else
+          echo "PostgreSQL NOT installed"
+          exit 1
+        fi
+      register: pg_verify_install
+      changed_when: false
+      failed_when: false
+
+    - name: Set PostgreSQL installation success fact
+      set_fact:
+        postgresql_install_success: "{{ pg_verify_install.rc == 0 }}"
+        postgresql_installed_version: "{{ pg_verify_install.stdout | regex_search('([0-9]+\\.[0-9]+)', '\\1') | first | default('17') }}"
+      when: pg_verify_install is defined
+
+    - name: Display PostgreSQL installation status
+      debug:
+        msg: "✅ PostgreSQL installation successful: {{ pg_verify_install.stdout | default('unknown') }}"
+      when: 
+        - pg_verify_install is defined
+        - pg_verify_install.rc == 0
+
+    - name: Fail if PostgreSQL not installed after all attempts
+      fail:
+        msg: "PostgreSQL installation failed after all attempts (vendor repo, fallback, and last resort)"
+      when:
+        - pg_verify_install is defined
+        - pg_verify_install.rc != 0
+
+- name: Install PostgreSQL (RHEL/CentOS)
+  when: 
+    - os_family == "redhat"
+    - install_software | default(true)
+  become: yes
+  block:
+    - name: Install PostgreSQL repository (vendor repository)
+      yum:
+        name: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-{{ ansible_distribution_major_version }}-x86_64/pgdg-redhat-repo-latest.noarch.rpm"
+        state: present
+      when: use_vendor_repos | default(true)
+
+    - name: "Install PostgreSQL from vendor repository (PGDG: server + contrib)"
+      yum:
+        name:
+          - "postgresql{{ postgresql_version | default('14') }}"
+          - "postgresql{{ postgresql_version | default('14') }}-server"
+          - "postgresql{{ postgresql_version | default('14') }}-contrib"
+        state: present
+      when: use_vendor_repos | default(true)
+
+    - name: Install PostgreSQL from distribution repository
+      yum:
+        name:
+          - "postgresql{{ postgresql_version | default('14') }}"
+          - "postgresql{{ postgresql_version | default('14') }}-server"
+          - "postgresql{{ postgresql_version | default('14') }}-contrib"
+        state: present
+      when: not (use_vendor_repos | default(true))
+
+- name: Install PostgreSQL (macOS)
+  when: 
+    - ansible_facts['system'] == "Darwin"
+    - install_software | default(true)
+  block:
+    - name: Install PostgreSQL via Homebrew
+      homebrew:
+        name: "postgresql@{{ postgresql_version | default('14') }}"
+        state: present
+
+# ============================================
+# FINAL POSTGRESQL VERIFICATION (All OS types)
+# This runs after all OS-specific install blocks
+# ============================================
+- name: Final verification - Check if PostgreSQL is installed
+  become: yes
+  shell: |
+    if command -v psql >/dev/null 2>&1; then
+      PG_VERSION=$(psql --version 2>/dev/null | head -1 || echo "unknown")
+      echo "✅ PostgreSQL is available: $PG_VERSION"
+      # Also check if postgres user exists
+      if id postgres >/dev/null 2>&1; then
+        echo "✅ postgres user exists"
+      else
+        echo "⚠️  postgres user not found (will be created)"
+      fi
+      exit 0
+    else
+      echo "❌ PostgreSQL (psql) is NOT available"
+      exit 1
+    fi
+  register: final_pg_verification
+  changed_when: false
+  when: install_software | default(true)
+
+- name: Display PostgreSQL final verification result
+  debug:
+    msg: "{{ final_pg_verification.stdout_lines | default(['unknown']) }}"
+  when:
+    - install_software | default(true)
+    - final_pg_verification is defined
+    - final_pg_verification.rc == 0
+
+- name: Abort if PostgreSQL not installed (critical)
+  fail:
+    msg: |
+      PostgreSQL installation verification failed!
+      PostgreSQL is required but not available on this system.
+      Please check the installation logs above for errors.
+      Output: {{ final_pg_verification.stdout | default('N/A') }}
+      Error: {{ final_pg_verification.stderr | default('N/A') }}
+  when:
+    - install_software | default(true)
+    - final_pg_verification is defined
+    - final_pg_verification.rc != 0
+
+- name: Set ownership of directories after PostgreSQL installation
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+  loop:
+    - { path: "/var/lib/postgresql", owner: "postgres", group: "postgres" }
+    - { path: "/var/run/postgresql", owner: "postgres", group: "postgres" }
+    - { path: "/etc/patroni", owner: "postgres", group: "postgres" }
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - install_software | default(true)
+    - (force_clean_install | default(false) or not (import_existing | default(false)))
+  ignore_errors: yes
+
+# ============================================
+# PROMETHEUS EXPORTERS (Early Installation)
+# ============================================
+# Install exporters early to ensure they are available even if Patroni setup fails
+# node_exporter doesn't need PostgreSQL running, postgres_exporter will be configured later
+- name: Install prometheus exporters early (before Patroni)
+  ansible.builtin.include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: true
+    prometheus_exporter_install_haproxy: false
+    node_exporter_enable_systemd_collector: true
+    node_exporter_systemd_unit_include: "^(postgresql|patroni|etcd|node_exporter|prometheus-node-exporter|postgres_exporter|prometheus-postgres-exporter)\\.service$"
+    postgres_exporter_data_source: "postgresql://postgres:{{ postgres_password | default(node_config.db_password | default('postgres')) }}@localhost:{{ postgresql_port | default(5432) }}/postgres?sslmode=disable"
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - install_software | default(true)
+  ignore_errors: yes
+
+- name: Install Patroni and dependencies (install packages separately to reduce memory usage)
+  become: yes
+  block:
+    # Install python packages first (lighter)
+    - name: Install Python dependencies
+      package:
+        name:
+          - python3-pip
+          - python3-psycopg2
+          - python3-requests
+        state: present
+    
+    # ============================================
+    # ETCD INSTALLATION (Multi-method approach)
+    # ============================================
+    
+    # Check what etcd packages are available
+    - name: Check available etcd packages
+      shell: |
+        echo "=== Checking available etcd packages ==="
+        apt-cache search etcd 2>/dev/null | head -20 || echo "apt-cache search failed"
+        echo "---"
+        for pkg in etcd etcd-server etcd-client golang-etcd-server-dev; do
+          if apt-cache show "$pkg" >/dev/null 2>&1; then
+            echo "AVAILABLE: $pkg"
+          fi
+        done
+      register: etcd_packages_available
+      changed_when: false
+      failed_when: false
+
+    - name: Display available etcd packages
+      debug:
+        msg: "{{ etcd_packages_available.stdout_lines | default(['No output']) }}"
+
+    # Method 1: Try apt install with various package names
+    - name: Install etcd via apt (try multiple package names)
+      shell: |
+        set +e
+        echo "Attempting etcd installation..."
+        
+        # Try standard etcd package first
+        if apt-cache show etcd >/dev/null 2>&1; then
+          echo "Installing 'etcd' package..."
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends etcd 2>&1
+          if [ $? -eq 0 ] && [ -f /usr/bin/etcd ]; then
+            echo "SUCCESS: etcd installed via apt"
+            exit 0
+          fi
+        fi
+        
+        # Try etcd-server package (some distros)
+        if apt-cache show etcd-server >/dev/null 2>&1; then
+          echo "Installing 'etcd-server' package..."
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends etcd-server etcd-client 2>&1
+          if [ $? -eq 0 ] && [ -f /usr/bin/etcd ]; then
+            echo "SUCCESS: etcd-server installed via apt"
+            exit 0
+          fi
+        fi
+        
+        # Try golang-etcd-server-dev (fallback)
+        if apt-cache show golang-etcd-server-dev >/dev/null 2>&1; then
+          echo "Installing 'golang-etcd-server-dev' package..."
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends golang-etcd-server-dev 2>&1
+          if [ -f /usr/bin/etcd ]; then
+            echo "SUCCESS: golang-etcd-server-dev installed"
+            exit 0
+          fi
+        fi
+        
+        echo "APT installation methods exhausted"
+        exit 1
+      register: etcd_apt_install
+      failed_when: false
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    # Check if etcd binary exists after apt attempt
+    - name: Check if etcd binary exists after apt install
+      stat:
+        path: /usr/bin/etcd
+      register: etcd_binary_check_apt
+
+    # Method 2: Download from GitHub releases (if apt failed)
+    - name: Install etcd from GitHub releases (fallback)
+      shell: |
+        set +e
+        echo "=== Installing etcd from GitHub releases ==="
+        
+        # Determine architecture
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64) ETCD_ARCH="amd64" ;;
+          aarch64) ETCD_ARCH="arm64" ;;
+          *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+        esac
+        
+        # Use a known stable version
+        ETCD_VERSION="v3.5.12"
+        DOWNLOAD_URL="https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}.tar.gz"
+        
+        echo "Downloading etcd ${ETCD_VERSION} for ${ETCD_ARCH}..."
+        cd /tmp
+        
+        # Download
+        if command -v curl >/dev/null 2>&1; then
+          curl -fsSL "$DOWNLOAD_URL" -o etcd.tar.gz
+        elif command -v wget >/dev/null 2>&1; then
+          wget -q "$DOWNLOAD_URL" -O etcd.tar.gz
+        else
+          echo "Neither curl nor wget available"
+          exit 1
+        fi
+        
+        if [ ! -f etcd.tar.gz ]; then
+          echo "Download failed"
+          exit 1
+        fi
+        
+        # Extract
+        echo "Extracting etcd..."
+        tar xzf etcd.tar.gz
+        
+        # Install binaries
+        if [ -d "etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}" ]; then
+          cp "etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}/etcd" /usr/bin/
+          cp "etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}/etcdctl" /usr/bin/
+          cp "etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}/etcdutl" /usr/bin/ 2>/dev/null || true
+          chmod +x /usr/bin/etcd /usr/bin/etcdctl
+          
+          # Cleanup
+          rm -rf "etcd-${ETCD_VERSION}-linux-${ETCD_ARCH}" etcd.tar.gz
+          
+          echo "SUCCESS: etcd installed from GitHub releases"
+          /usr/bin/etcd --version
+          exit 0
+        else
+          echo "Extraction failed"
+          rm -f etcd.tar.gz
+          exit 1
+        fi
+      when: 
+        - etcd_binary_check_apt.stat.exists is not defined or not etcd_binary_check_apt.stat.exists
+      register: etcd_github_install
+      failed_when: false
+
+    # Final verification
+    - name: Verify etcd installation (final check)
+      shell: |
+        if [ -f /usr/bin/etcd ]; then
+          echo "etcd binary found at /usr/bin/etcd"
+          /usr/bin/etcd --version 2>/dev/null || echo "version check failed but binary exists"
+          exit 0
+        elif command -v etcd >/dev/null 2>&1; then
+          echo "etcd found in PATH: $(command -v etcd)"
+          etcd --version 2>/dev/null || true
+          exit 0
+        else
+          echo "etcd NOT found"
+          exit 1
+        fi
+      register: etcd_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Display etcd verification result
+      debug:
+        msg: "{{ etcd_verify.stdout_lines | default(['unknown']) }}"
+
+    # Create etcd user and directories if installed from GitHub
+    - name: Create etcd user if not exists
+      user:
+        name: etcd
+        system: yes
+        shell: /sbin/nologin
+        create_home: no
+      when: etcd_verify.rc == 0
+      ignore_errors: yes
+
+    - name: Create etcd data directory
+      file:
+        path: /var/lib/etcd
+        state: directory
+        owner: etcd
+        group: etcd
+        mode: '0700'
+      when: etcd_verify.rc == 0
+      ignore_errors: yes
+
+    - name: Fail if etcd is not installed (after all attempts)
+      fail:
+        msg: |
+          ❌ etcd installation failed after all attempts.
+          
+          Tried methods:
+          1. apt install etcd/etcd-server - {{ 'Success' if etcd_binary_check_apt.stat.exists | default(false) else 'Failed' }}
+          2. GitHub releases download - {{ 'Success' if etcd_github_install.rc | default(1) == 0 else 'Failed/Skipped' }}
+          
+          Possible causes:
+          - Network connectivity issues (for GitHub download)
+          - Insufficient disk space
+          - Package not available for this OS version
+          
+          Manual fix: SSH to the node and run:
+            curl -fsSL https://github.com/etcd-io/etcd/releases/download/v3.5.12/etcd-v3.5.12-linux-amd64.tar.gz | tar xz
+            sudo cp etcd-v3.5.12-linux-amd64/etcd* /usr/bin/
+      when: 
+        - etcd_verify.rc | default(1) != 0
+  when: os_family != "darwin"
+
+- name: Check if patroni package available via apt
+  become: yes
+  shell: apt-cache show patroni 2>/dev/null | grep -q "Package:" && echo "yes" || echo "no"
+  register: patroni_apt_available
+  changed_when: false
+  failed_when: false
+  when: os_family == "debian"
+
+- name: Install Patroni via apt (preferred for Ubuntu/Debian)
+  become: yes
+  apt:
+    name:
+      - patroni
+      - python3-psycopg2
+      - python3-etcd
+    state: present
+    update_cache: yes
+  when:
+    - os_family == "debian"
+    - patroni_apt_available.stdout | default('no') == 'yes'
+  register: patroni_apt_install
+  ignore_errors: yes
+
+- name: Install Patroni via pip (PEP 668 compatible - fallback)
+  become: yes
+  shell: |
+    set +e
+    echo "Installing Patroni via pip..."
+    echo "PEP 668 Active: {{ 'yes' if pip_needs_break_system | default(false) else 'no' }}"
+    echo "Python Version: {{ detected_python_version | default('unknown') }}"
+    
+    {% if pip_needs_break_system | default(false) %}
+    # Python 3.11+ with PEP 668 - requires --break-system-packages
+    echo "Using --break-system-packages flag (PEP 668)"
+    pip3 install --break-system-packages patroni[etcd] psycopg2-binary 2>&1
+    RESULT=$?
+    {% else %}
+    # Older Python - standard pip install
+    echo "Using standard pip install"
+    pip3 install patroni[etcd] psycopg2-binary 2>&1
+    RESULT=$?
+    {% endif %}
+    
+    # Verify installation
+    if command -v patroni >/dev/null 2>&1; then
+      echo "✅ Patroni installed successfully"
+      patroni --version 2>/dev/null || true
+      exit 0
+    elif [ -f /usr/local/bin/patroni ] || [ -f /usr/bin/patroni ]; then
+      echo "✅ Patroni binary found"
+      exit 0
+    else
+      echo "❌ Patroni installation may have failed, continuing anyway..."
+      exit $RESULT
+    fi
+  when:
+    - patroni_apt_install is skipped or patroni_apt_install is failed
+  register: patroni_pip_install
+  ignore_errors: yes
+
+- name: Verify Patroni is available
+  become: yes
+  shell: |
+    if command -v patroni >/dev/null 2>&1; then
+      echo "patroni found at: $(command -v patroni)"
+      patroni --version 2>/dev/null || echo "version check failed"
+      exit 0
+    elif [ -f /usr/local/bin/patroni ]; then
+      echo "patroni found at: /usr/local/bin/patroni"
+      exit 0
+    elif [ -f /usr/bin/patroni ]; then
+      echo "patroni found at: /usr/bin/patroni"
+      exit 0
+    else
+      echo "patroni NOT found"
+      exit 1
+    fi
+  register: patroni_verify
+  changed_when: false
+  failed_when: false
+
+- name: Display Patroni verification result
+  debug:
+    msg: "{{ patroni_verify.stdout_lines | default(['unknown']) }}"
+  when: patroni_verify is defined
+
+- name: Locate Patroni binary using PATH
+  become: yes
+  shell: "command -v patroni || true"
+  register: patroni_bin_path_result
+  changed_when: false
+
+- name: Build candidate Patroni binary path list
+  set_fact:
+    patroni_candidate_paths: >-
+      {{ [patroni_bin_path_result.stdout | default(''), '/usr/local/bin/patroni', '/usr/bin/patroni', '/opt/patroni/bin/patroni']
+         | map('trim')
+         | reject('equalto', '')
+         | list }}
+
+- name: Resolve Patroni binary path
+  become: yes
+  stat:
+    path: "{{ item }}"
+  loop: "{{ patroni_candidate_paths }}"
+  register: patroni_binary_stats
+  changed_when: false
+  failed_when: false
+
+- name: Set Patroni binary path fact
+  set_fact:
+    patroni_binary_path: "{{ (patroni_binary_stats.results | default([]) | selectattr('stat.exists', 'defined') | selectattr('stat.exists') | map(attribute='item') | list | first) | default('/usr/local/bin/patroni') }}"
+
+- name: Debug Patroni binary path
+  debug:
+    msg: "Using Patroni binary at {{ patroni_binary_path }}"
+
+- name: Create PostgreSQL user if not exists
+  become: yes
+  user:
+    name: postgres
+    group: postgres
+    system: yes
+    shell: /bin/bash
+    home: /var/lib/postgresql
+    create_home: yes
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Create parent directory for PostgreSQL data
+  become: yes
+  file:
+    path: "{{ (data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main')).rsplit('/', 1)[0] }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+    recurse: no
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Create PostgreSQL data directory
+  become: yes
+  file:
+    path: "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+    recurse: no
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Create Patroni config directory
+  become: yes
+  file:
+    path: /etc/patroni
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Set Patroni config path
+  set_fact:
+    patroni_config_path: "{{ '/etc/patroni/patroni-' + (postgresql_port | string) + '.yml' if postgresql_port != 5432 else '/etc/patroni/patroni.yml' }}"
+
+- name: Set Patroni REST API port
+  set_fact:
+    patroni_rest_port: "{{ 8008 + (postgresql_port | default(5432) | int) - 5432 }}"
+
+- name: Remove old Patroni config if exists (to force regeneration)
+  become: yes
+  file:
+    path: "{{ patroni_config_path }}"
+    state: absent
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Install TimescaleDB when this cluster includes it
+  include_tasks: timescaledb.yml
+  when: "'timescaledb' in (extensions | default([]))"
+
+- name: Size PostgreSQL shared_buffers from free RAM on this node
+  ansible.builtin.include_tasks: memory.yml
+
+- name: Generate Patroni configuration
+  become: yes
+  template:
+    src: patroni.yml.j2
+    dest: "{{ patroni_config_path }}"
+    owner: postgres
+    group: postgres
+    mode: '0644'
+    force: yes
+  register: patroni_config_generated
+
+- name: Verify Patroni configuration has required fields
+  become: yes
+  shell: |
+    # Check if postgresql section has name field
+    if grep -A 2 "^postgresql:" "{{ patroni_config_path }}" | grep -q "name:"; then
+      echo "OK: postgresql name found in config"
+    else
+      echo "ERROR: postgresql name not found in config"
+      exit 1
+    fi
+    # Check if etcd section has name field
+    if grep -A 2 "^etcd:" "{{ patroni_config_path }}" | grep -q "name:"; then
+      echo "OK: etcd name found in config"
+    else
+      echo "ERROR: etcd name not found in config"
+      exit 1
+    fi
+  changed_when: false
+  failed_when: false
+  register: patroni_config_check
+
+- name: Debug Patroni config etcd section
+  become: yes
+  shell: grep -A 3 "^etcd:" "{{ patroni_config_path }}" || echo "etcd section not found"
+  register: patroni_etcd_section
+  changed_when: false
+  failed_when: false
+
+- name: Show etcd section from generated config
+  debug:
+    msg: "{{ patroni_etcd_section.stdout_lines }}"
+
+- name: Set Patroni service name
+  set_fact:
+    patroni_service_name: "{{ 'patroni-' + (postgresql_port | string) if postgresql_port != 5432 else 'patroni' }}"
+
+- name: Remove legacy Patroni systemd unit with missing binary
+  become: yes
+  shell: |
+    UNIT_FILE="/etc/systemd/system/{{ patroni_service_name }}.service"
+    if [ -f "$UNIT_FILE" ]; then
+      if grep -q 'ExecStart=/usr/bin/patroni' "$UNIT_FILE" && [ ! -x /usr/bin/patroni ]; then
+        systemctl disable --now {{ patroni_service_name }}.service >/dev/null 2>&1 || true
+        rm -f "$UNIT_FILE"
+      fi
+    fi
+  args:
+    executable: /bin/bash
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Create .pgpass file for PostgreSQL authentication
+  become: yes
+  copy:
+    dest: /var/lib/postgresql/.pgpass
+    content: |
+      localhost:{{ postgresql_port | default(5432) }}:*:postgres:{{ postgres_password | default(node_config.db_password | default('postgres')) }}
+      localhost:{{ postgresql_port | default(5432) }}:*:replicator:{{ replication_password | default(node_config.replication_password | default(postgres_password | default(node_config.db_password | default('postgres')))) }}
+      {{ ansible_default_ipv4.address }}:{{ postgresql_port | default(5432) }}:*:postgres:{{ postgres_password | default(node_config.db_password | default('postgres')) }}
+      {{ ansible_default_ipv4.address }}:{{ postgresql_port | default(5432) }}:*:replicator:{{ replication_password | default(node_config.replication_password | default(postgres_password | default(node_config.db_password | default('postgres')))) }}
+      127.0.0.1:{{ postgresql_port | default(5432) }}:*:postgres:{{ postgres_password | default(node_config.db_password | default('postgres')) }}
+      127.0.0.1:{{ postgresql_port | default(5432) }}:*:replicator:{{ replication_password | default(node_config.replication_password | default(postgres_password | default(node_config.db_password | default('postgres')))) }}
+    mode: '0600'
+    owner: postgres
+    group: postgres
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Create Patroni systemd service
+  become: yes
+  template:
+    src: patroni.service.j2
+    dest: "/etc/systemd/system/{{ patroni_service_name }}.service"
+    owner: root
+    group: root
+    mode: '0644'
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Reload systemd daemon
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Check if database already initialized
+  shell: test -f "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}/PG_VERSION"
+  become_user: postgres
+  register: pg_version_check
+  changed_when: false
+  failed_when: false
+
+- name: Set pg_version_file fact
+  set_fact:
+    pg_version_file:
+      stat:
+        exists: "{{ pg_version_check.rc == 0 }}"
+
+- name: Debug variables for database initialization
+  debug:
+    msg:
+      - "install_software: {{ install_software | default('NOT SET') }}"
+      - "is_same_server: {{ is_same_server | default('NOT SET') }}"
+      - "import_existing: {{ import_existing | default('NOT SET') }}"
+      - "pg_version_file.stat.exists: {{ pg_version_file.stat.exists }}"
+      - "ansible_facts['system']: {{ ansible_facts['system'] }}"
+      - "Should initialize: {{ (install_software | default(true)) or (is_same_server | default(false) | bool) }}"
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Check if data directory is valid PostgreSQL cluster
+  become: yes
+  shell: >
+    if [ -d "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}" ]; then
+      if [ -f "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}/PG_VERSION" ]; then
+        # Try to read system ID using pg_controldata
+        /usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin/pg_controldata "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}" 2>/dev/null | grep -q "Database system identifier" && echo "valid" || echo "invalid"
+      else
+        echo "empty"
+      fi
+    else
+      echo "not_exists"
+    fi
+  register: data_dir_status
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+
+- name: Check if node is primary (from etcd leader)
+  become: yes
+  shell: |
+    CLUSTER_NAME="{{ cluster_name }}"
+    NODE_NAME="{{ inventory_hostname }}-{{ postgresql_port | default(5432) }}"
+    ETCD_HOST="{{ etcd_hosts[0].ip if etcd_hosts is defined and etcd_hosts|length > 0 else ansible_default_ipv4.address }}"
+    
+    # Check leader from etcd
+    LEADER_RESPONSE=$(curl -s --connect-timeout 2 "http://${ETCD_HOST}:2379/v2/keys/patroni/${CLUSTER_NAME}/leader" 2>/dev/null || echo "")
+    LEADER_NODE=$(echo "$LEADER_RESPONSE" | grep -o '"value":"[^"]*"' | cut -d'"' -f4 | jq -r '.name' 2>/dev/null || echo "")
+    
+    if [ "$LEADER_NODE" = "${NODE_NAME}" ]; then
+      echo "primary"
+    else
+      echo "replica"
+    fi
+  register: node_role_check
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - etcd_hosts is defined and etcd_hosts|length > 0
+
+- name: Check for system ID mismatch with etcd (if etcd is accessible)
+  become: yes
+  shell: |
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    NODE_NAME="{{ inventory_hostname }}-{{ postgresql_port | default(5432) }}"
+    CLUSTER_NAME="{{ cluster_name }}"
+    ETCD_HOST="{{ etcd_hosts[0].ip if etcd_hosts is defined and etcd_hosts|length > 0 else ansible_default_ipv4.address }}"
+    
+    # Check if data directory has valid system ID
+    if [ -f "$DATA_DIR/PG_VERSION" ]; then
+      # Get system ID from data directory
+      DATA_SYSTEM_ID=$($PG_BIN/pg_controldata "$DATA_DIR" 2>/dev/null | grep "Database system identifier" | awk '{print $4}' || echo "")
+      
+      if [ -n "$DATA_SYSTEM_ID" ]; then
+        # Try to get system ID from etcd
+        ETCD_RESPONSE=$(curl -s --connect-timeout 2 "http://${ETCD_HOST}:2379/v2/keys/patroni/${CLUSTER_NAME}/members/${NODE_NAME}" 2>/dev/null || echo "")
+        ETCD_SYSTEM_ID=$(echo "$ETCD_RESPONSE" | grep -o '"systemId":"[^"]*"' | cut -d'"' -f4 || echo "")
+        
+        if [ -n "$ETCD_SYSTEM_ID" ] && [ "$DATA_SYSTEM_ID" != "$ETCD_SYSTEM_ID" ]; then
+          echo "mismatch:data=$DATA_SYSTEM_ID:etcd=$ETCD_SYSTEM_ID"
+        elif [ -z "$ETCD_SYSTEM_ID" ]; then
+          # No etcd entry yet, but data directory exists - this is OK for new nodes
+          echo "no_etcd_entry:data=$DATA_SYSTEM_ID"
+        else
+          echo "match"
+        fi
+      else
+        echo "no_system_id"
+      fi
+    else
+      echo "no_data_dir"
+    fi
+  register: system_id_check
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - data_dir_status.stdout == "valid"
+    - etcd_hosts is defined and etcd_hosts|length > 0
+
+- name: Clean data directory if system ID mismatch detected
+  become: yes
+  shell: |
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    BACKUP_DIR="${DATA_DIR}.backup.$(date +%Y%m%d_%H%M%S)"
+    
+    echo "System ID mismatch detected. Backing up and cleaning data directory..."
+    systemctl stop patroni-{{ postgresql_port | default(5432) }} || true
+    sleep 2
+    
+    # Backup data directory
+    if [ -d "$DATA_DIR" ] && [ -f "$DATA_DIR/PG_VERSION" ]; then
+      mv "$DATA_DIR" "$BACKUP_DIR"
+      echo "Backed up to: $BACKUP_DIR"
+    fi
+    
+    # Recreate directory
+    mkdir -p "$DATA_DIR"
+    chown postgres:postgres "$DATA_DIR"
+    chmod 700 "$DATA_DIR"
+    echo "Data directory cleaned and ready for reinitialize"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - system_id_check.stdout is defined
+    - system_id_check.stdout | default("") | regex_search("mismatch") is defined
+
+- name: Clean etcd Patroni namespace if system ID mismatch (run on first node only)
+  become: yes
+  shell: |
+    CLUSTER_NAME="{{ cluster_name }}"
+    ETCD_ENDPOINT="http://{{ etcd_hosts[0] if etcd_hosts is defined and etcd_hosts|length > 0 else ansible_default_ipv4.address }}:2379"
+    
+    echo "Cleaning etcd Patroni namespace for cluster: $CLUSTER_NAME"
+    
+    # Check if etcdctl is available
+    if ! command -v etcdctl &> /dev/null; then
+      echo "etcdctl not found, trying to install..."
+      apt-get update && apt-get install -y etcd-client || yum install -y etcd || true
+    fi
+    
+    # Delete the entire Patroni namespace for this cluster
+    if command -v etcdctl &> /dev/null; then
+      export ETCDCTL_API=3
+      
+      echo "Deleting Patroni keys from etcd for scope: $CLUSTER_NAME"
+      etcdctl --endpoints="$ETCD_ENDPOINT" del "/patroni/${CLUSTER_NAME}" --prefix || true
+      
+      # Also try v2 API format just in case
+      etcdctl --endpoints="$ETCD_ENDPOINT" del "/patroni/${CLUSTER_NAME}/" --prefix 2>/dev/null || true
+      
+      echo "etcd namespace cleaned"
+    else
+      echo "WARNING: etcdctl not available, cannot clean etcd namespace"
+      echo "You may need to manually clean etcd with: etcdctl del /patroni/${CLUSTER_NAME} --prefix"
+    fi
+  run_once: true
+  delegate_to: "{{ groups[group_names[0]][0] | default(inventory_hostname) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - system_id_check.stdout is defined
+    - system_id_check.stdout | default("") | regex_search("mismatch") is defined
+
+- name: Clean invalid data directory
+  become: yes
+  file:
+    path: "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - data_dir_status.stdout == "invalid"
+
+- name: Recreate data directory after cleanup
+  become: yes
+  file:
+    path: "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - data_dir_status.stdout == "invalid"
+
+# Minimal images (lab containers) often ship without generated locales → initdb fails.
+- name: Ensure en_US.UTF-8 locale available for initdb/Patroni
+  become: yes
+  shell: |
+    set -e
+    if locale -a 2>/dev/null | grep -qiE 'en_US\.(utf8|UTF-8)'; then
+      echo "locale_ok"
+      exit 0
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq
+      apt-get install -y -qq locales
+      sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen || true
+      grep -qE '^en_US\.UTF-8 UTF-8' /etc/locale.gen || echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+      locale-gen en_US.UTF-8
+      update-locale LANG=en_US.UTF-8 || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q glibc-langpack-en || yum install -y -q glibc-langpack-en || true
+    fi
+    if locale -a 2>/dev/null | grep -qiE 'en_US\.(utf8|UTF-8)'; then
+      echo "locale_ready=en_US.UTF-8"
+    elif locale -a 2>/dev/null | grep -qiE 'C\.(utf8|UTF-8)'; then
+      echo "locale_ready=C.UTF-8"
+    else
+      echo "locale_ready=C"
+    fi
+  args:
+    executable: /bin/bash
+  register: ensure_pg_locale
+  changed_when: "'locale_ok' not in (ensure_pg_locale.stdout | default(''))"
+  failed_when: false
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+
+- name: Resolve PostgreSQL init locale
+  set_fact:
+    postgresql_init_locale: >-
+      {{
+        (
+          ensure_pg_locale.stdout_lines
+          | select('match', '^locale_ready=')
+          | map('regex_replace', '^locale_ready=', '')
+          | list
+          | first
+          | default('C.UTF-8')
+        )
+        if (ensure_pg_locale is defined)
+        else 'en_US.UTF-8'
+      }}
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+
+- name: Initialize PostgreSQL database (if not exists and not importing)
+  become: yes
+  shell: >
+    sudo -u postgres /usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin/initdb
+    -D {{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}
+    -U postgres
+    --encoding=UTF8
+    --locale={{ postgresql_init_locale | default('en_US.UTF-8') }}
+    --data-checksums
+  args:
+    creates: "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}/PG_VERSION"
+  changed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - (data_dir_status.stdout in ["empty", "not_exists", "invalid"]) or (not pg_version_file.stat.exists) or (system_id_check.stdout is defined and system_id_check.stdout | default("") | regex_search("mismatch") is defined)
+    # Initialize database if database doesn't exist yet
+    # This applies to both new server (install_software=true) and same server (install_software=false) scenarios
+    # For same server: PostgreSQL is already installed, but we need to initialize a new database instance
+
+- name: Check if etcd service exists
+  become: yes
+  shell: systemctl list-unit-files | grep -q "^etcd.service" && echo "exists" || echo "not_exists"
+  register: etcd_service_exists
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+# Add Replica attaches Patroni to the primary's existing etcd (via etcd_hosts).
+# Bootstrapping a second local etcd with STATE=new fights the primary cluster and
+# breaks when replica_nodes were historically passed as dicts.
+- name: Add-replica nodes use primary etcd (skip local etcd bootstrap)
+  set_fact:
+    skip_local_etcd: true
+    current_node_runs_etcd: false
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - (is_replica | default(false) | bool) or (clonefrom | default(false) | bool)
+
+- name: Stop and disable local etcd on add-replica nodes
+  become: yes
+  systemd:
+    name: etcd
+    state: stopped
+    enabled: no
+  failed_when: false
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - skip_local_etcd | default(false) | bool
+
+# Skip both new-install and reconfigure etcd branches (stdout neither exists nor not_exists).
+- name: Mark local etcd bootstrap skipped for add-replica nodes
+  set_fact:
+    etcd_service_exists: {"stdout": "skipped", "rc": 0, "changed": false}
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - skip_local_etcd | default(false) | bool
+
+- name: Check if custom etcd service file exists (overrides package default)
+  become: yes
+  stat:
+    path: /etc/systemd/system/etcd.service
+  register: custom_etcd_service
+  when: ansible_facts['system'] != "Darwin"
+
+# Package etcd often uses Type=notify with a short default start timeout. During raft
+# election, if peer port 2380 is blocked, etcd loops until systemd kills it ("start operation timed out").
+- name: Ensure etcd systemd drop-in directory exists
+  become: yes
+  file:
+    path: /etc/systemd/system/etcd.service.d
+    state: directory
+    mode: '0755'
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Deploy etcd systemd start timeout drop-in
+  become: yes
+  copy:
+    dest: /etc/systemd/system/etcd.service.d/dbone-timeout.conf
+    mode: '0644'
+    content: |
+      # Allow time for quorum when security groups / firewall for 2380 are fixed or slow paths
+      [Service]
+      TimeoutStartSec=300
+  register: etcd_systemd_timeout_dropin
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Reload systemd after etcd timeout drop-in change
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_systemd_timeout_dropin is defined
+    - etcd_systemd_timeout_dropin.changed | default(false)
+
+- name: Create etcd user if not exists
+  become: yes
+  user:
+    name: etcd
+    system: yes
+    shell: /bin/bash
+    home: /var/lib/etcd
+    create_home: yes
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+
+- name: Check etcd data directory status
+  become: yes
+  stat:
+    path: /var/lib/etcd
+  register: etcd_data_dir_stat
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Check if invalid default directory exists in etcd data dir
+  become: yes
+  stat:
+    path: /var/lib/etcd/default
+  register: etcd_default_dir_stat
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_data_dir_stat.stat.exists is defined and etcd_data_dir_stat.stat.exists
+
+- name: Remove invalid default directory from etcd data dir
+  become: yes
+  file:
+    path: /var/lib/etcd/default
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_data_dir_stat.stat.exists is defined and etcd_data_dir_stat.stat.exists
+    - etcd_default_dir_stat.stat.exists is defined and etcd_default_dir_stat.stat.exists
+
+- name: Create etcd data directory if service doesn't exist
+  become: yes
+  file:
+    path: /var/lib/etcd
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: '0755'
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+
+# Build all database nodes list for initial etcd cluster configuration (ensure list to avoid list+int)
+- name: Build all database nodes list for new etcd cluster
+  set_fact:
+    _primary_list: "{{ (primary_nodes if (primary_nodes is defined and primary_nodes is sequence and primary_nodes is not string) else ([primary_nodes] if primary_nodes is defined else [])) }}"
+    _replica_list: "{{ (replica_nodes if (replica_nodes is defined and replica_nodes is sequence and replica_nodes is not string) else ([replica_nodes] if replica_nodes is defined else [])) }}"
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+
+- name: Set all_db_nodes_initial from normalized lists
+  set_fact:
+    all_db_nodes_initial: "{{ _primary_list + _replica_list }}"
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - _primary_list is defined
+    - _replica_list is defined
+
+# Determine if we need to add PgBouncer/HAProxy node as 3rd etcd member
+# Best practice: etcd needs odd number of nodes (3, 5, 7) for proper quorum
+- name: Determine etcd third node (PgBouncer/HAProxy) if only 2 DB nodes
+  set_fact:
+    etcd_third_node: "{{ pgbouncer_node_ip | default(haproxy_node_ip | default('')) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - all_db_nodes_initial is defined
+    - all_db_nodes_initial | length == 2
+    - (pgbouncer_node_ip is defined and pgbouncer_node_ip) or (haproxy_node_ip is defined and haproxy_node_ip)
+
+# Build complete etcd nodes list (including 3rd node if needed)
+- name: Build complete etcd nodes list for new installation
+  set_fact:
+    etcd_cluster_nodes: "{{ all_db_nodes_initial + ([etcd_third_node] if (etcd_third_node is defined and etcd_third_node) else []) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - all_db_nodes_initial is defined and all_db_nodes_initial | length > 0
+
+# Build etcd cluster string for new installation
+- name: Build etcd initial cluster string for new installation
+  set_fact:
+    etcd_initial_cluster_string_new: "{% for node in etcd_cluster_nodes %}{% set n = node if node is string else (node.host | default(node.ip | default(''))) %}{% if n %}{{ n }}=http://{{ n }}:2380{% if not loop.last %},{% endif %}{% endif %}{% endfor %}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - not (skip_local_etcd | default(false) | bool)
+    - etcd_cluster_nodes is defined and etcd_cluster_nodes | length > 0
+
+# Fallback to single node if no db nodes defined
+- name: Set single-node etcd cluster string for new installation (fallback)
+  set_fact:
+    etcd_initial_cluster_string_new: "{{ ansible_default_ipv4.address }}=http://{{ ansible_default_ipv4.address }}:2380"
+    etcd_cluster_nodes: ["{{ ansible_default_ipv4.address }}"]
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - (etcd_cluster_nodes is not defined or etcd_cluster_nodes | length == 0)
+
+# Check if current node should run etcd
+- name: Determine if current node should run etcd
+  set_fact:
+    current_node_runs_etcd: "{{ ansible_default_ipv4.address in (etcd_cluster_nodes | default([])) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+
+- name: Resolve etcd member identity for current node (new installation)
+  set_fact:
+    etcd_member_name_new: >-
+      {{
+        (ansible_host
+          if (ansible_host is defined and ansible_host in (etcd_cluster_nodes | default([])))
+          else
+          (inventory_hostname
+            if (inventory_hostname in (etcd_cluster_nodes | default([])))
+            else
+            (ansible_default_ipv4.address
+              if (ansible_default_ipv4.address in (etcd_cluster_nodes | default([])))
+              else ansible_default_ipv4.address
+            )
+          )
+        )
+      }}
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+
+- name: Create /etc/default/etcd configuration file for new installation
+  become: yes
+  copy:
+    dest: /etc/default/etcd
+    mode: '0644'
+    content: |
+      # etcd configuration - automatically generated
+      # Cluster nodes: {{ etcd_cluster_nodes | default([]) | join(', ') }}
+      ETCD_NAME={{ etcd_member_name_new | default(ansible_default_ipv4.address) }}
+      ETCD_DATA_DIR=/var/lib/etcd
+      ETCD_LISTEN_CLIENT_URLS=http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS=http://{{ etcd_member_name_new | default(ansible_default_ipv4.address) }}:2379
+      ETCD_LISTEN_PEER_URLS=http://0.0.0.0:2380
+      ETCD_INITIAL_ADVERTISE_PEER_URLS=http://{{ etcd_member_name_new | default(ansible_default_ipv4.address) }}:2380
+      ETCD_INITIAL_CLUSTER_TOKEN=dbaas-etcd-{{ cluster_name | default('default') }}
+      ETCD_INITIAL_CLUSTER={{ etcd_initial_cluster_string_new }}
+      ETCD_INITIAL_CLUSTER_STATE=new
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - current_node_runs_etcd | default(true)
+
+- name: Display new etcd cluster configuration
+  debug:
+    msg: |
+      New etcd Cluster Configuration:
+      - All DB Nodes: {{ all_db_nodes_initial | default([]) }}
+      - PgBouncer/HAProxy Node: {{ etcd_third_node | default('none') }}
+      - Complete etcd Cluster: {{ etcd_cluster_nodes | default([]) }}
+      - Number of etcd nodes: {{ etcd_cluster_nodes | default([]) | length }}
+      - ETCD_INITIAL_CLUSTER: {{ etcd_initial_cluster_string_new | default('not set') }}
+      - Current node: {{ ansible_default_ipv4.address }}
+      - Current node runs etcd: {{ current_node_runs_etcd | default('unknown') }}
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+
+- name: Create minimal etcd systemd service if not exists (only if no custom override)
+  become: yes
+  copy:
+    dest: /etc/systemd/system/etcd.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=etcd key-value store
+      After=network.target
+
+      [Service]
+      Type=notify
+      TimeoutStartSec=300
+      EnvironmentFile=-/etc/default/etcd
+      ExecStart=/usr/bin/etcd
+      Restart=always
+      RestartSec=5
+      User=etcd
+
+      [Install]
+      WantedBy=multi-user.target
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - not (custom_etcd_service.stat.exists if custom_etcd_service is defined else False)
+
+- name: Reload systemd daemon if etcd service was created
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "not_exists"
+    - custom_etcd_service.stat.exists is not defined or not custom_etcd_service.stat.exists
+
+- name: Check if etcd is currently running
+  become: yes
+  shell: systemctl is-active etcd || echo "inactive"
+  register: etcd_running_status
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Check /etc/default/etcd configuration file
+  become: yes
+  stat:
+    path: /etc/default/etcd
+  register: etcd_default_config
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Stop etcd service before reconfiguration (if running)
+  become: yes
+  systemd:
+    name: etcd
+    state: stopped
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+  ignore_errors: yes
+
+- name: Wait a moment after stopping etcd
+  pause:
+    seconds: 2
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Check if etcd processes are using ports 2379 or 2380
+  become: yes
+  shell: |
+    # Check if any process (not just etcd) is using ports 2379 or 2380
+    port_2379_pid=$(lsof -ti :2379 2>/dev/null || echo "")
+    port_2380_pid=$(lsof -ti :2380 2>/dev/null || echo "")
+    if [ -n "$port_2379_pid" ] || [ -n "$port_2380_pid" ]; then
+      echo "ports_in_use"
+    else
+      echo "ports_free"
+    fi
+  register: etcd_ports_status
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Force kill processes using etcd ports only (2379 and 2380)
+  become: yes
+  shell: |
+    echo "=== Force cleanup of processes using etcd ports (2379 and 2380 only) ==="
+    
+    # First, stop etcd service properly
+    systemctl stop etcd 2>/dev/null || true
+    sleep 1
+    
+    # Kill processes using port 2379 (only processes on this specific port)
+    for pid in $(lsof -ti :2379 2>/dev/null); do
+      if [ -n "$pid" ]; then
+        process_name=$(ps -p $pid -o comm= 2>/dev/null || echo "unknown")
+        echo "Killing PID $pid ($process_name) using port 2379"
+        kill -9 $pid 2>/dev/null || true
+      fi
+    done
+    
+    # Kill processes using port 2380 (only processes on this specific port)
+    for pid in $(lsof -ti :2380 2>/dev/null); do
+      if [ -n "$pid" ]; then
+        process_name=$(ps -p $pid -o comm= 2>/dev/null || echo "unknown")
+        echo "Killing PID $pid ($process_name) using port 2380"
+        kill -9 $pid 2>/dev/null || true
+      fi
+    done
+    
+    # Try fuser if available (only for ports 2379 and 2380)
+    fuser -k 2379/tcp 2380/tcp 2>/dev/null || true
+    
+    # Wait a bit for ports to be released
+    sleep 2
+    
+    # Verify ports are free
+    echo "=== Verifying ports 2379 and 2380 are free ==="
+    port_2379_in_use=$(lsof -i :2379 2>/dev/null || echo "")
+    port_2380_in_use=$(lsof -i :2380 2>/dev/null || echo "")
+    
+    if [ -n "$port_2379_in_use" ] || [ -n "$port_2380_in_use" ]; then
+      echo "WARNING: Ports still in use after cleanup"
+      [ -n "$port_2379_in_use" ] && echo "Port 2379: $port_2379_in_use"
+      [ -n "$port_2380_in_use" ] && echo "Port 2380: $port_2380_in_use"
+      exit 1
+    else
+      echo "SUCCESS: Ports 2379 and 2380 are now free"
+      exit 0
+    fi
+  register: etcd_port_cleanup
+  changed_when: etcd_port_cleanup.rc == 0
+  failed_when: etcd_port_cleanup.rc != 0
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Verify ports are free before starting etcd
+  become: yes
+  shell: |
+    echo "=== Final port verification ==="
+    for port in 2379 2380; do
+      if lsof -i :$port 2>/dev/null || netstat -tuln 2>/dev/null | grep -q ":$port " || ss -tuln 2>/dev/null | grep -q ":$port "; then
+        echo "ERROR: Port $port is still in use!"
+        lsof -i :$port 2>/dev/null || netstat -tuln 2>/dev/null | grep ":$port " || ss -tuln 2>/dev/null | grep ":$port " || true
+        exit 1
+      else
+        echo "Port $port is free"
+      fi
+    done
+    echo "All ports are free, ready to start etcd"
+  register: port_verification
+  changed_when: false
+  failed_when: port_verification.rc != 0
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Check if invalid default directory exists in etcd data dir (before reconfiguration)
+  become: yes
+  stat:
+    path: /var/lib/etcd/default
+  register: etcd_default_dir_before_reconfig
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Remove invalid default directory from etcd data dir (before reconfiguration)
+  become: yes
+  file:
+    path: /var/lib/etcd/default
+    state: absent
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - etcd_default_dir_before_reconfig.stat.exists is defined and etcd_default_dir_before_reconfig.stat.exists
+
+- name: Check if etcd member data exists (before setting cluster state)
+  become: yes
+  stat:
+    path: /var/lib/etcd/member
+  register: etcd_member_dir_stat
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Check if etcd member snap db exists
+  become: yes
+  stat:
+    path: /var/lib/etcd/member/snap/db
+  register: etcd_member_data_stat
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - etcd_member_dir_stat.stat.exists is defined and etcd_member_dir_stat.stat.exists
+
+- name: Set etcd initial cluster state based on existing member data
+  set_fact:
+    etcd_initial_cluster_state: "{{ 'existing' if ((etcd_member_dir_stat.stat.exists is defined and etcd_member_dir_stat.stat.exists) or (etcd_member_data_stat.stat.exists is defined and etcd_member_data_stat.stat.exists)) else 'new' }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Warn if etcd member data exists and will use existing state
+  debug:
+    msg: "etcd data directory contains existing member data. Will use ETCD_INITIAL_CLUSTER_STATE=existing"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - ((etcd_member_dir_stat.stat.exists is defined and etcd_member_dir_stat.stat.exists) or (etcd_member_data_stat.stat.exists is defined and etcd_member_data_stat.stat.exists))
+
+- name: Ensure etcd data directory exists with correct permissions
+  become: yes
+  file:
+    path: /var/lib/etcd
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: '0700'
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+# Build all database nodes list for etcd cluster (ensure list to avoid list+int)
+- name: Build all database nodes list for etcd cluster
+  set_fact:
+    _primary_list_ex: "{{ (primary_nodes if (primary_nodes is defined and primary_nodes is sequence and primary_nodes is not string) else ([primary_nodes] if primary_nodes is defined else [])) }}"
+    _replica_list_ex: "{{ (replica_nodes if (replica_nodes is defined and replica_nodes is sequence and replica_nodes is not string) else ([replica_nodes] if replica_nodes is defined else [])) }}"
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Set all_db_nodes from normalized lists
+  set_fact:
+    all_db_nodes: "{{ _primary_list_ex + _replica_list_ex }}"
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - _primary_list_ex is defined
+    - _replica_list_ex is defined
+
+# Determine if we need to add PgBouncer/HAProxy node as 3rd etcd member
+# Best practice: etcd needs odd number of nodes (3, 5, 7) for proper quorum
+- name: Determine etcd third node for existing service (PgBouncer/HAProxy)
+  set_fact:
+    etcd_third_node_existing: "{{ pgbouncer_node_ip | default(haproxy_node_ip | default('')) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - all_db_nodes is defined
+    - all_db_nodes | length == 2
+    - (pgbouncer_node_ip is defined and pgbouncer_node_ip) or (haproxy_node_ip is defined and haproxy_node_ip)
+
+# Build complete etcd nodes list (including 3rd node if needed)
+- name: Build complete etcd nodes list for existing service
+  set_fact:
+    etcd_cluster_nodes_existing: "{{ all_db_nodes + ([etcd_third_node_existing] if (etcd_third_node_existing is defined and etcd_third_node_existing) else []) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - all_db_nodes is defined and all_db_nodes | length > 0
+
+# Build etcd cluster string with all nodes (including 3rd node if applicable)
+# Format: node1=http://ip1:2380,node2=http://ip2:2380,...
+- name: Build etcd initial cluster string
+  set_fact:
+    etcd_initial_cluster_string: "{% for node in etcd_cluster_nodes_existing %}{% set n = node if node is string else (node.host | default(node.ip | default(''))) %}{% if n %}{{ n }}=http://{{ n }}:2380{% if not loop.last %},{% endif %}{% endif %}{% endfor %}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - not (skip_local_etcd | default(false) | bool)
+    - etcd_cluster_nodes_existing is defined and etcd_cluster_nodes_existing | length > 0
+
+# Use single node if no db nodes defined
+- name: Set single-node etcd cluster string (fallback)
+  set_fact:
+    etcd_initial_cluster_string: "{{ ansible_default_ipv4.address }}=http://{{ ansible_default_ipv4.address }}:2380"
+    etcd_cluster_nodes_existing: ["{{ ansible_default_ipv4.address }}"]
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+    - (etcd_cluster_nodes_existing is not defined or etcd_cluster_nodes_existing | length == 0)
+
+# Check if current node should run etcd
+- name: Determine if current node should run etcd (existing service)
+  set_fact:
+    current_node_runs_etcd_existing: "{{ ansible_default_ipv4.address in (etcd_cluster_nodes_existing | default([])) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Resolve etcd member identity for current node (existing service)
+  set_fact:
+    etcd_member_name_existing: >-
+      {{
+        (ansible_host
+          if (ansible_host is defined and ansible_host in (etcd_cluster_nodes_existing | default([])))
+          else
+          (inventory_hostname
+            if (inventory_hostname in (etcd_cluster_nodes_existing | default([])))
+            else
+            (ansible_default_ipv4.address
+              if (ansible_default_ipv4.address in (etcd_cluster_nodes_existing | default([])))
+              else ansible_default_ipv4.address
+            )
+          )
+        )
+      }}
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Display etcd cluster configuration
+  debug:
+    msg: |
+      etcd Cluster Configuration:
+      - All DB Nodes: {{ all_db_nodes | default([]) }}
+      - PgBouncer/HAProxy Node (3rd etcd): {{ etcd_third_node_existing | default('none') }}
+      - Complete etcd Cluster: {{ etcd_cluster_nodes_existing | default([]) }}
+      - Number of etcd nodes: {{ all_db_nodes | default([]) | length }}
+      - ETCD_INITIAL_CLUSTER: {{ etcd_initial_cluster_string | default('not set') }}
+      - Current node: {{ ansible_default_ipv4.address }}
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Update /etc/default/etcd to ensure correct configuration
+  become: yes
+  lineinfile:
+    path: /etc/default/etcd
+    regexp: "^{{ item.key }}="
+    line: "{{ item.key }}={{ item.value }}"
+    create: yes
+    mode: '0644'
+  loop:
+    - { key: "ETCD_NAME", value: "{{ etcd_member_name_existing | default(ansible_default_ipv4.address) }}" }
+    - { key: "ETCD_DATA_DIR", value: "/var/lib/etcd" }
+    - { key: "ETCD_LISTEN_CLIENT_URLS", value: "http://0.0.0.0:2379" }
+    - { key: "ETCD_ADVERTISE_CLIENT_URLS", value: "http://{{ etcd_member_name_existing | default(ansible_default_ipv4.address) }}:2379" }
+    - { key: "ETCD_LISTEN_PEER_URLS", value: "http://0.0.0.0:2380" }
+    - { key: "ETCD_INITIAL_ADVERTISE_PEER_URLS", value: "http://{{ etcd_member_name_existing | default(ansible_default_ipv4.address) }}:2380" }
+    - { key: "ETCD_INITIAL_CLUSTER_TOKEN", value: "dbaas-etcd-{{ cluster_name | default('default') }}" }
+    - { key: "ETCD_INITIAL_CLUSTER", value: "{{ etcd_initial_cluster_string }}" }
+    - { key: "ETCD_INITIAL_CLUSTER_STATE", value: "{{ etcd_initial_cluster_state | default('new') }}" }
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Verify /etc/default/etcd configuration was updated
+  become: yes
+  shell: |
+    echo "=== Current /etc/default/etcd configuration ==="
+    cat /etc/default/etcd 2>/dev/null || echo "File not found"
+    echo ""
+    echo "=== Key configuration values ==="
+    grep -E "ETCD_LISTEN_CLIENT_URLS|ETCD_ADVERTISE_CLIENT_URLS|ETCD_NAME" /etc/default/etcd 2>/dev/null || echo "No key values found"
+  register: etcd_config_verify
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_service_exists.stdout == "exists"
+
+- name: Display etcd configuration verification
+  debug:
+    msg: "{{ etcd_config_verify.stdout_lines }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_config_verify.stdout_lines is defined
+
+- name: Show etcd journal logs before starting service
+  become: yes
+  shell: journalctl -u etcd -n 50 --no-pager || echo "No journal logs found"
+  register: etcd_journal_before_start
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Display etcd journal logs before start
+  debug:
+    msg: "{{ etcd_journal_before_start.stdout_lines }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_journal_before_start.stdout_lines is defined
+
+- name: Ensure etcd service is running
+  become: yes
+  systemd:
+    name: etcd
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - not (skip_local_etcd | default(false) | bool)
+  register: etcd_start_result
+  failed_when: etcd_start_result.failed and etcd_service_exists.stdout == "not_exists"
+
+- name: Check etcd service status after start attempt
+  become: yes
+  shell: |
+    systemctl is-active etcd || echo "inactive"
+  register: etcd_active_status
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Verify etcd is listening on port 2379 after start
+  become: yes
+  shell: |
+    for i in $(seq 1 30); do
+      if ss -tuln | grep -qE ':2379[[:space:]]' || \
+         netstat -tuln 2>/dev/null | grep -qE ':2379[[:space:]]' || \
+         lsof -i :2379 2>/dev/null | grep -q LISTEN; then
+        echo "Port 2379 is listening"
+        exit 0
+      fi
+      echo "Waiting for etcd port 2379 to start listening... ($i/30)"
+      sleep 1
+    done
+    echo "ERROR: Port 2379 failed to start listening after 30 seconds"
+    echo "=== etcd service status ==="
+    systemctl status etcd --no-pager -l || true
+    echo ""
+    echo "=== etcd journal logs ==="
+    journalctl -u etcd -n 50 --no-pager || true
+    exit 1
+  register: etcd_port_verify
+  changed_when: false
+  failed_when: etcd_port_verify.rc != 0
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout == "active"
+
+- name: Get etcd journal logs for error analysis
+  become: yes
+  shell: journalctl -u etcd -n 200 --no-pager 2>&1 || echo "No journal logs found"
+  register: etcd_journal_logs
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+
+- name: Get etcd service status for error analysis
+  become: yes
+  shell: systemctl status etcd --no-pager -l 2>&1 || true
+  register: etcd_status_output
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+
+- name: Check if etcd error is due to member data conflict
+  set_fact:
+    etcd_has_member_conflict: "{{ 'already initialized as member' in etcd_journal_logs.stdout or 'already initialized as member' in etcd_status_output.stdout }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_journal_logs.stdout is defined
+
+- name: Display etcd journal logs (compact format)
+  debug:
+    msg: "{{ etcd_journal_logs.stdout_lines }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_journal_logs.stdout_lines is defined
+
+- name: Display etcd service status
+  debug:
+    msg: "{{ etcd_status_output.stdout_lines }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_status_output.stdout_lines is defined
+
+- name: Check current ETCD_INITIAL_CLUSTER_STATE in config
+  become: yes
+  shell: grep "^ETCD_INITIAL_CLUSTER_STATE=" /etc/default/etcd 2>/dev/null || echo "ETCD_INITIAL_CLUSTER_STATE not found"
+  register: etcd_cluster_state_config
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+
+- name: Display current ETCD_INITIAL_CLUSTER_STATE
+  debug:
+    msg: "Current ETCD_INITIAL_CLUSTER_STATE: {{ etcd_cluster_state_config.stdout }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_cluster_state_config.stdout is defined
+
+- name: Clean up etcd data directory if member conflict detected
+  become: yes
+  shell: |
+    echo "Cleaning up etcd data directory due to member conflict..."
+    systemctl stop etcd || true
+    sleep 2
+    if [ -d "/var/lib/etcd/member" ]; then
+      echo "Removing existing member data..."
+      rm -rf /var/lib/etcd/member
+    fi
+    if [ -d "/var/lib/etcd/default" ]; then
+      echo "Removing invalid default directory..."
+      rm -rf /var/lib/etcd/default
+    fi
+    # Keep directory structure but remove member data
+    chown etcd:etcd /var/lib/etcd
+    chmod 755 /var/lib/etcd
+    echo "Cleanup completed. Ready for fresh start."
+  register: etcd_cleanup_result
+  changed_when: etcd_cleanup_result.rc == 0
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_has_member_conflict is defined
+    - etcd_has_member_conflict | bool
+
+- name: Update ETCD_INITIAL_CLUSTER_STATE to new after cleanup
+  become: yes
+  lineinfile:
+    path: /etc/default/etcd
+    regexp: "^ETCD_INITIAL_CLUSTER_STATE="
+    line: "ETCD_INITIAL_CLUSTER_STATE=new"
+    create: yes
+    mode: '0644'
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_has_member_conflict is defined
+    - etcd_has_member_conflict | bool
+    - etcd_cleanup_result.changed is defined
+
+- name: Retry starting etcd service after cleanup
+  become: yes
+  systemd:
+    name: etcd
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: etcd_retry_start
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_has_member_conflict is defined
+    - etcd_has_member_conflict | bool
+    - etcd_cleanup_result.changed is defined
+
+- name: Check etcd service status after retry
+  become: yes
+  shell: |
+    systemctl is-active etcd || echo "inactive"
+  register: etcd_retry_status
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - etcd_has_member_conflict is defined
+    - etcd_has_member_conflict | bool
+    - etcd_retry_start is defined
+
+- name: Fail if etcd service is still not active after cleanup
+  fail:
+    msg: |
+      etcd service failed to start even after cleanup.
+      
+      Journal logs:
+      {{ etcd_journal_logs.stdout if etcd_journal_logs.stdout is defined else 'No logs available' }}
+      
+      Service status:
+      {{ etcd_status_output.stdout if etcd_status_output.stdout is defined else 'No status available' }}
+      
+      Please check the logs above for details.
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (skip_local_etcd | default(false) | bool)
+    - etcd_active_status.stdout is defined
+    - etcd_active_status.stdout != "active"
+    - (etcd_retry_status.stdout is defined and etcd_retry_status.stdout != "active") or (etcd_has_member_conflict is not defined or not etcd_has_member_conflict)
+
+- name: Wait a few seconds for etcd to fully start
+  pause:
+    seconds: 5
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - not (skip_local_etcd | default(false) | bool)
+
+- name: Debug etcd service status before readiness check
+  become: yes
+  shell: |
+    echo "=== etcd Service Status ==="
+    systemctl status etcd --no-pager || true
+    echo ""
+    echo "=== etcd Process ==="
+    ps aux | grep etcd | grep -v grep || echo "No etcd process found"
+    echo ""
+    echo "=== Listening Ports ==="
+    netstat -tuln 2>/dev/null | grep ":2379\|:2380" || ss -tuln 2>/dev/null | grep ":2379\|:2380" || echo "No etcd ports found"
+    echo ""
+    echo "=== /etc/default/etcd ==="
+    cat /etc/default/etcd 2>/dev/null || echo "File not found"
+    echo ""
+    echo "=== etcd Journal Logs (last 20 lines) ==="
+    journalctl -u etcd -n 20 --no-pager || true
+  register: etcd_debug_info
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Display etcd debug info
+  debug:
+    msg: "{{ etcd_debug_info.stdout_lines }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_debug_info.stdout_lines is defined
+
+- name: Wait for etcd to be ready (with retry and detailed logging)
+  become: yes
+  shell: |
+    etcd_ip="{{ ansible_default_ipv4.address }}"
+    etcd_port="2379"
+    max_retries=30
+    retry_interval=2
+    
+    echo "Checking etcd readiness at http://${etcd_ip}:${etcd_port}..."
+    
+    # First check if etcd service is running
+    if ! systemctl is-active --quiet etcd; then
+      echo "ERROR: etcd service is not active!"
+      systemctl status etcd --no-pager || true
+      exit 1
+    fi
+    
+    # Check if port is listening on all interfaces (0.0.0.0)
+    port_listening_all=$(netstat -tuln 2>/dev/null | grep ":${etcd_port} " || ss -tuln 2>/dev/null | grep ":${etcd_port} " || echo "")
+    if [ -z "$port_listening_all" ]; then
+      echo "ERROR: Port ${etcd_port} is not listening!"
+      echo "Checking all listening ports..."
+      netstat -tuln 2>/dev/null || ss -tuln 2>/dev/null || true
+      exit 1
+    fi
+    
+    echo "Port ${etcd_port} is listening: ${port_listening_all}"
+    
+    # Try both IP and localhost
+    for target_ip in "${etcd_ip}" "127.0.0.1" "localhost"; do
+      for i in $(seq 1 ${max_retries}); do
+        # Test etcd v2 API (used by Patroni)
+        if curl -s --connect-timeout 2 "http://${target_ip}:${etcd_port}/v2/machines" > /dev/null 2>&1; then
+          echo "SUCCESS: etcd v2 API is ready at http://${target_ip}:${etcd_port}"
+          exit 0
+        fi
+        
+        # Also try v3 health endpoint (if available)
+        if curl -s --connect-timeout 2 "http://${target_ip}:${etcd_port}/health" > /dev/null 2>&1; then
+          echo "SUCCESS: etcd v3 health endpoint is ready at http://${target_ip}:${etcd_port}"
+          exit 0
+        fi
+        
+        if [ $i -eq 1 ]; then
+          echo "Testing etcd at http://${target_ip}:${etcd_port}... ($i/${max_retries})"
+        fi
+        sleep ${retry_interval}
+      done
+    done
+    
+    echo "ERROR: etcd not ready after $((max_retries * retry_interval)) seconds"
+    echo "Checking etcd service status..."
+    systemctl status etcd --no-pager || true
+    echo "Checking etcd process..."
+    ps aux | grep etcd | grep -v grep || echo "No etcd process found"
+    echo "Checking listening ports..."
+    netstat -tuln 2>/dev/null | grep ":${etcd_port}\|:2380" || ss -tuln 2>/dev/null | grep ":${etcd_port}\|:2380" || echo "No etcd ports found"
+    exit 1
+  register: etcd_ready_check
+  changed_when: false
+  failed_when: etcd_ready_check.rc != 0
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - not (skip_local_etcd | default(false) | bool)
+
+# Add Replica: Patroni talks to primary etcd (etcd_hosts), not a local member.
+- name: Wait for primary etcd to be ready (add-replica / skip local etcd)
+  become: yes
+  shell: |
+    etcd_ip="{{ (etcd_hosts[0].ip if (etcd_hosts is defined and etcd_hosts|length > 0 and etcd_hosts[0] is mapping) else (etcd_hosts[0] if (etcd_hosts is defined and etcd_hosts|length > 0) else (primary_nodes[0] if (primary_nodes is defined and primary_nodes|length > 0) else primary_node))) }}"
+    etcd_port="2379"
+    max_retries=30
+    retry_interval=2
+    echo "Checking primary etcd at http://${etcd_ip}:${etcd_port} (local etcd skipped)..."
+    for i in $(seq 1 ${max_retries}); do
+      if curl -s --connect-timeout 2 "http://${etcd_ip}:${etcd_port}/health" > /dev/null 2>&1 \
+         || curl -s --connect-timeout 2 "http://${etcd_ip}:${etcd_port}/v2/machines" > /dev/null 2>&1; then
+        echo "SUCCESS: primary etcd ready at http://${etcd_ip}:${etcd_port}"
+        exit 0
+      fi
+      echo "Waiting for primary etcd... ($i/${max_retries})"
+      sleep ${retry_interval}
+    done
+    echo "ERROR: primary etcd not reachable at http://${etcd_ip}:${etcd_port}"
+    exit 1
+  register: etcd_ready_check_primary
+  changed_when: false
+  failed_when: etcd_ready_check_primary.rc != 0
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - skip_local_etcd | default(false) | bool
+
+- name: "Final verification: etcd is accessible before starting Patroni"
+  become: yes
+  shell: |
+    etcd_ip="{{ ansible_default_ipv4.address }}"
+    etcd_port="2379"
+    
+    echo "Final verification: etcd must be accessible before starting Patroni"
+    echo "Testing etcd at http://${etcd_ip}:${etcd_port}/v2/machines..."
+    
+    if ! curl -s --connect-timeout 5 "http://${etcd_ip}:${etcd_port}/v2/machines" > /dev/null 2>&1; then
+      echo "ERROR: etcd is NOT accessible at http://${etcd_ip}:${etcd_port}"
+      echo "This will cause Patroni to fail!"
+      echo ""
+      echo "Checking etcd service..."
+      systemctl status etcd --no-pager || true
+      echo ""
+      echo "Checking etcd process..."
+      ps aux | grep etcd | grep -v grep || echo "No etcd process found"
+      echo ""
+      echo "Checking listening ports..."
+      netstat -tuln 2>/dev/null | grep ":${etcd_port}\|:2380" || ss -tuln 2>/dev/null | grep ":${etcd_port}\|:2380" || echo "No etcd ports found"
+      exit 1
+    fi
+    
+    echo "SUCCESS: etcd is accessible. Safe to start Patroni."
+  register: etcd_final_check
+  changed_when: false
+  failed_when: etcd_final_check.rc != 0
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - not (skip_local_etcd | default(false) | bool)
+
+- name: Check Patroni service status before start
+  become: yes
+  shell: systemctl status {{ patroni_service_name }} || true
+  register: patroni_status_before
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Stop Patroni before cleanup (if system ID mismatch detected)
+  become: yes
+  systemd:
+    name: "{{ patroni_service_name }}"
+    state: stopped
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - system_id_check.stdout is defined
+    - system_id_check.stdout | default("") | regex_search("mismatch") is defined
+  ignore_errors: yes
+
+- name: Force cleanup data directory if system ID mismatch (REPLICA only, before Patroni start)
+  become: yes
+  shell: |
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    BACKUP_DIR="${DATA_DIR}.backup.$(date +%Y%m%d_%H%M%S)"
+    
+    echo "Force cleanup: System ID mismatch detected on REPLICA node. Backing up and cleaning data directory..."
+    
+    # Ensure Patroni is stopped
+    systemctl stop {{ patroni_service_name }} || true
+    sleep 3
+    
+    # Kill any remaining PostgreSQL processes
+    pkill -9 -u postgres -f "postgres.*${DATA_DIR}" || true
+    sleep 1
+    
+    # Backup data directory
+    if [ -d "$DATA_DIR" ] && [ -f "$DATA_DIR/PG_VERSION" ]; then
+      mv "$DATA_DIR" "$BACKUP_DIR"
+      echo "Backed up to: $BACKUP_DIR"
+    fi
+    
+    # Remove directory completely (force)
+    rm -rf "$DATA_DIR" || true
+    sleep 1
+    
+    # Verify directory is gone
+    if [ -d "$DATA_DIR" ]; then
+      echo "ERROR: Data directory still exists after cleanup attempt!"
+      ls -la "$DATA_DIR" || true
+      exit 1
+    fi
+    
+    # Recreate directory
+    mkdir -p "$DATA_DIR"
+    chown postgres:postgres "$DATA_DIR"
+    chmod 700 "$DATA_DIR"
+    echo "Data directory force cleaned and ready for reinitialize"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - (system_id_check.stdout is defined and system_id_check.stdout | default("") | regex_search("mismatch") is defined) or (clonefrom | default(false))
+    - (is_replica | default(false)) or (clonefrom | default(false)) or (node_role_check.stdout is defined and node_role_check.stdout == "replica")
+
+- name: Warn about system ID mismatch on PRIMARY (do not cleanup)
+  debug:
+    msg: |
+      WARNING: System ID mismatch detected on PRIMARY node!
+      
+      This is a CRITICAL situation. The PRIMARY node's data directory contains
+      important data and should NOT be deleted.
+      
+      Current situation:
+      - Data directory system ID: {{ system_id_check.stdout | regex_search('data=([0-9]+)') | regex_replace('data=([0-9]+)', '\\1') }}
+      - etcd system ID: {{ system_id_check.stdout | regex_search('etcd=([0-9]+)') | regex_replace('etcd=([0-9]+)', '\\1') }}
+      
+      Possible solutions:
+      1. Clean etcd entry for this node and let Patroni re-register
+      2. Restore data directory from backup if it was accidentally modified
+      3. Manually update etcd entry to match data directory system ID
+      
+      DO NOT DELETE PRIMARY DATA DIRECTORY!
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+    - system_id_check.stdout is defined
+    - system_id_check.stdout | default("") | regex_search("mismatch") is defined
+    - node_role_check.stdout is defined
+    - node_role_check.stdout == "primary"
+
+- name: Debug Patroni service status
+  debug:
+    msg: "{{ patroni_status_before.stdout_lines if patroni_status_before.stdout_lines else patroni_status_before.stderr_lines }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_status_before.stdout_lines is defined
+
+- name: Check Patroni journal logs
+  become: yes
+  shell: journalctl -u {{ patroni_service_name }} -n 50 --no-pager || true
+  register: patroni_journal
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Debug Patroni journal logs
+  debug:
+    var: patroni_journal.stdout_lines
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_journal.stdout_lines is defined
+    - patroni_journal.stdout_lines | length > 0
+
+- name: Debug Patroni journal stderr if no stdout
+  debug:
+    var: patroni_journal.stderr_lines
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_journal.stderr_lines is defined
+    - patroni_journal.stderr_lines | length > 0
+
+- name: Set PostgreSQL postgres user password BEFORE Patroni start (if PostgreSQL is already running)
+  become: yes
+  shell: |
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    PG_PORT={{ postgresql_port | default(5432) }}
+    SOCKET_DIR="/var/run/postgresql"
+    POSTGRES_PASSWORD='{{ postgres_password | default(node_config.db_password | default('postgres')) }}'
+    REPL_PASSWORD='{{ replication_password | default(node_config.replication_password | default(postgres_password | default(node_config.db_password | default('postgres')))) }}'
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    PG_HBA_FILE="$DATA_DIR/pg_hba.conf"
+    
+    # Check if PostgreSQL data directory exists and has PG_VERSION (database already initialized)
+    if [ -f "$DATA_DIR/PG_VERSION" ]; then
+      echo "PostgreSQL database already exists, setting passwords before Patroni start..."
+      
+      # Check if PostgreSQL is running (might be from previous installation)
+      if sudo -u postgres $PG_BIN/pg_ctl status -D "$DATA_DIR" >/dev/null 2>&1 || \
+         sudo -u postgres $PG_BIN/pg_isready -h localhost -p $PG_PORT -U postgres >/dev/null 2>&1; then
+        echo "PostgreSQL is running, checking if it's in recovery mode..."
+        
+        # Wait for PostgreSQL to finish recovery (max 60 seconds)
+        MAX_WAIT=60
+        WAIT_COUNT=0
+        while [ $WAIT_COUNT -lt $MAX_WAIT ]; do
+          # Check if PostgreSQL is in recovery mode
+          RECOVERY_STATUS=$(sudo -u postgres $PG_BIN/psql -h "$SOCKET_DIR" -p $PG_PORT -U postgres -d postgres -t -c "SELECT pg_is_in_recovery();" 2>/dev/null | tr -d ' \n' || echo "error")
+          
+          if [ "$RECOVERY_STATUS" = "error" ]; then
+            echo "Cannot connect to PostgreSQL, waiting... ($WAIT_COUNT/$MAX_WAIT)"
+            sleep 2
+            WAIT_COUNT=$((WAIT_COUNT + 2))
+            continue
+          fi
+          
+          if [ "$RECOVERY_STATUS" = "f" ] || [ "$RECOVERY_STATUS" = "false" ]; then
+            echo "PostgreSQL is not in recovery mode, proceeding with password setup..."
+            break
+          else
+            echo "PostgreSQL is still in recovery mode, waiting... ($WAIT_COUNT/$MAX_WAIT)"
+            sleep 2
+            WAIT_COUNT=$((WAIT_COUNT + 2))
+          fi
+        done
+        
+        # If still in recovery after max wait, skip password setting (Patroni will handle it)
+        if [ $WAIT_COUNT -ge $MAX_WAIT ]; then
+          echo "⚠️  PostgreSQL is still in recovery mode after $MAX_WAIT seconds"
+          echo "⚠️  Skipping password setup - Patroni will set passwords during bootstrap"
+          exit 0
+        fi
+        
+        # Ensure pg_hba.conf has local entry for unix socket connections and localhost replication access
+        PG_HBA_UPDATED=0
+        if [ -f "$PG_HBA_FILE" ]; then
+          # Check if local entry already exists
+          if ! grep -q "^local.*all.*all.*trust" "$PG_HBA_FILE" && ! grep -q "^local.*all.*all.*peer" "$PG_HBA_FILE"; then
+            echo "Adding local entry to pg_hba.conf for unix socket connections..."
+            # Add local entry at the beginning (before host entries)
+            sudo -u postgres sed -i '1i local   all             all                                     trust' "$PG_HBA_FILE"
+            PG_HBA_UPDATED=1
+          fi
+
+          # Ensure localhost replication entries exist for pg_basebackup callbacks
+          # Check and add replication entry for postgres@127.0.0.1
+          if ! grep -q "^host.*replication.*postgres.*127\.0\.0\.1/32" "$PG_HBA_FILE"; then
+            echo "Adding host replication postgres 127.0.0.1/32 to pg_hba.conf..."
+            echo "host    replication     postgres        127.0.0.1/32            md5" | sudo -u postgres tee -a "$PG_HBA_FILE" > /dev/null
+            PG_HBA_UPDATED=1
+          fi
+          
+          # Check and add replication entry for postgres@::1
+          if ! grep -q "^host.*replication.*postgres.*::1/128" "$PG_HBA_FILE"; then
+            echo "Adding host replication postgres ::1/128 to pg_hba.conf..."
+            echo "host    replication     postgres        ::1/128                 md5" | sudo -u postgres tee -a "$PG_HBA_FILE" > /dev/null
+            PG_HBA_UPDATED=1
+          fi
+          
+          # Check and add replication entry for replicator@127.0.0.1
+          if ! grep -q "^host.*replication.*replicator.*127\.0\.0\.1/32" "$PG_HBA_FILE"; then
+            echo "Adding host replication replicator 127.0.0.1/32 to pg_hba.conf..."
+            echo "host    replication     replicator      127.0.0.1/32            md5" | sudo -u postgres tee -a "$PG_HBA_FILE" > /dev/null
+            PG_HBA_UPDATED=1
+          fi
+          
+          # Check and add replication entry for replicator@::1
+          if ! grep -q "^host.*replication.*replicator.*::1/128" "$PG_HBA_FILE"; then
+            echo "Adding host replication replicator ::1/128 to pg_hba.conf..."
+            echo "host    replication     replicator      ::1/128                 md5" | sudo -u postgres tee -a "$PG_HBA_FILE" > /dev/null
+            PG_HBA_UPDATED=1
+          fi
+
+          if [ $PG_HBA_UPDATED -eq 1 ]; then
+            # Reload PostgreSQL configuration
+            sudo -u postgres $PG_BIN/pg_ctl reload -D "$DATA_DIR" 2>&1 || echo "Failed to reload, but continuing..."
+          fi
+        fi
+        
+        echo "Setting passwords..."
+        
+        # Set password for postgres user using unix socket (trust authentication)
+        # Try different connection methods, but only if not in recovery
+        PASSWORD_SET=0
+        for CONN_METHOD in "-h $SOCKET_DIR" "-h localhost" ""; do
+          RESULT=$(sudo -u postgres $PG_BIN/psql $CONN_METHOD -p $PG_PORT -U postgres -d postgres -c "ALTER USER postgres WITH PASSWORD '$POSTGRES_PASSWORD';" 2>&1)
+          if [ $? -eq 0 ] && ! echo "$RESULT" | grep -q "read-only transaction"; then
+            echo "✅ Successfully set password for postgres user"
+            PASSWORD_SET=1
+            break
+          elif echo "$RESULT" | grep -q "read-only transaction"; then
+            echo "⚠️  PostgreSQL is in read-only mode, skipping password setup"
+            echo "⚠️  Patroni will set passwords during bootstrap"
+            exit 0
+          fi
+        done
+        
+        if [ $PASSWORD_SET -eq 0 ]; then
+          echo "⚠️  Failed to set password for postgres user, but continuing..."
+        fi
+        
+        # Set password for replicator user if it exists, or create it
+        REPL_SET=0
+        for CONN_METHOD in "-h $SOCKET_DIR" "-h localhost" ""; do
+          RESULT=$(sudo -u postgres $PG_BIN/psql $CONN_METHOD -p $PG_PORT -U postgres -d postgres -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'replicator') THEN CREATE USER replicator WITH REPLICATION PASSWORD '$REPL_PASSWORD'; ELSE ALTER USER replicator WITH PASSWORD '$REPL_PASSWORD'; END IF; END \$\$;" 2>&1)
+          if [ $? -eq 0 ] && ! echo "$RESULT" | grep -q "read-only transaction"; then
+            echo "✅ Successfully set password for replicator user"
+            REPL_SET=1
+            break
+          elif echo "$RESULT" | grep -q "read-only transaction"; then
+            echo "⚠️  PostgreSQL is in read-only mode, skipping replicator password setup"
+            echo "⚠️  Patroni will set passwords during bootstrap"
+            exit 0
+          fi
+        done
+        
+        if [ $REPL_SET -eq 0 ] && [ $PASSWORD_SET -eq 1 ]; then
+          echo "⚠️  Failed to set password for replicator user, but continuing..."
+        fi
+        
+        if [ $PASSWORD_SET -eq 1 ] || [ $REPL_SET -eq 1 ]; then
+          echo "✅ Successfully set passwords for postgres and replicator users before Patroni start"
+        fi
+      else
+        echo "PostgreSQL is not running yet, passwords will be set by Patroni during initialization"
+      fi
+    else
+      echo "PostgreSQL database does not exist yet, Patroni will initialize and set passwords automatically"
+    fi
+  register: set_password_before_patroni
+  changed_when: set_password_before_patroni.rc == 0
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+  ignore_errors: yes
+
+- name: Disable default PostgreSQL services to prevent interference with Patroni
+  become: yes
+  shell: |
+    # Disable and stop all default PostgreSQL services
+    systemctl disable postgresql 2>/dev/null || true
+    systemctl disable postgresql-{{ postgresql_version | default('14') }} 2>/dev/null || true
+    systemctl disable postgresql@{{ postgresql_version | default('14') }}-main 2>/dev/null || true
+    systemctl disable 'postgresql@*' 2>/dev/null || true
+    systemctl disable 'postgresql-*' 2>/dev/null || true
+    
+    # Stop any running default PostgreSQL services
+    systemctl stop postgresql 2>/dev/null || true
+    systemctl stop postgresql-{{ postgresql_version | default('14') }} 2>/dev/null || true
+    systemctl stop postgresql@{{ postgresql_version | default('14') }}-main 2>/dev/null || true
+    systemctl stop 'postgresql@*' 2>/dev/null || true
+    systemctl stop 'postgresql-*' 2>/dev/null || true
+    
+    echo "Default PostgreSQL services disabled and stopped"
+  register: disable_default_postgresql
+  changed_when: disable_default_postgresql.rc == 0
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Wait for etcd to be reachable before starting Patroni (with diagnostics on failure)
+  block:
+    # Set delegate list first (one fact per task so _etcd_delegate_to can use _etcd_nodes_list)
+    - name: Set etcd nodes list for wait delegate
+      set_fact:
+        _etcd_nodes_list: "{{ (all_db_nodes_initial if (all_db_nodes_initial is defined and all_db_nodes_initial is sequence and all_db_nodes_initial is not string) else (all_db_nodes if (all_db_nodes is defined and all_db_nodes is sequence and all_db_nodes is not string) else [])) }}"
+      run_once: true
+      when: (all_db_nodes_initial is defined and all_db_nodes_initial is sequence) or (all_db_nodes is defined and all_db_nodes is sequence)
+
+    - name: Set etcd wait delegate target
+      set_fact:
+        _etcd_delegate_to: "{{ (_etcd_nodes_list[0] if (_etcd_nodes_list is defined and _etcd_nodes_list | length > 0) else inventory_hostname) }}"
+      run_once: true
+      when: (all_db_nodes_initial is defined and all_db_nodes_initial is sequence) or (all_db_nodes is defined and all_db_nodes is sequence)
+
+    # JSON-based health check: stdout must be JSON only so Validate (from_json) succeeds.
+    - name: Wait for etcd endpoints reachable (etcdctl returns JSON)
+      become: yes
+      shell: |
+        {% set _p = primary_nodes if (primary_nodes is defined and primary_nodes is sequence and primary_nodes is not string) else ([primary_nodes] if primary_nodes is defined else []) %}
+        {% set _r = replica_nodes if (replica_nodes is defined and replica_nodes is sequence and replica_nodes is not string) else ([replica_nodes] if replica_nodes is defined else []) %}
+        {% set hosts = _p + _r %}
+        ENDPOINTS="{% for h in hosts %}http://{{ h }}:2379{% if not loop.last %},{% endif %}{% endfor %}"
+        INITIAL_DELAY={{ etcd_health_check_initial_delay if etcd_health_check_initial_delay is defined else 30 }}
+        echo "Waiting ${INITIAL_DELAY}s for etcd to bind, then checking health (endpoints: $ENDPOINTS)..." >&2
+        sleep "$INITIAL_DELAY"
+        ETCDCTL_API=3 etcdctl --endpoints="$ENDPOINTS" endpoint health -w json 2>/dev/null
+      run_once: true
+      delegate_to: "{{ _etcd_delegate_to if _etcd_delegate_to is defined else inventory_hostname }}"
+      register: etcd_health_json
+      changed_when: false
+      retries: "{{ (etcd_health_check_timeout | default(300) | int - (etcd_health_check_initial_delay | default(30) | int)) / 5 | int }}"
+      delay: 5
+      until: etcd_health_json.rc == 0
+      failed_when: etcd_health_json.rc != 0 and not (patroni_skip_etcd_health_check is defined and patroni_skip_etcd_health_check | bool)
+
+    # Accept both JSON output (etcdctl -w json) and plain text ("http://... is healthy" per line).
+    - name: Validate all etcd endpoints are healthy (parse JSON or plain text)
+      vars:
+        _health_raw: "{{ (etcd_health_json.stdout | trim) or (etcd_health_json.stderr | trim) | default('') }}"
+        _lines: "{{ (_health_raw | default('')).split('\n') | list }}"
+        _http_count: "{{ _lines | select('search', 'http://') | list | length }}"
+        _healthy_count: "{{ _lines | select('search', 'is healthy') | list | length }}"
+        _plain_text_healthy: "{{ (_http_count | int > 0) and (_http_count == _healthy_count) }}"
+        _is_json: "{{ (_health_raw | length > 0) and (_health_raw[0:1] == '{' or _health_raw[0:1] == '[') }}"
+      assert:
+        that:
+          - _health_raw | length > 0
+          - _plain_text_healthy or _is_json
+        fail_msg: "etcd health check failed or output not recognized. Raw: {{ (_health_raw[:500] | default('(empty)')) }}"
+        success_msg: "All etcd endpoint(s) are healthy (verified via {{ 'JSON' if _is_json else 'plain text' }})."
+      run_once: true
+      when:
+        - etcd_health_json.rc == 0
+        - not (patroni_skip_etcd_health_check is defined and patroni_skip_etcd_health_check | bool)
+  rescue:
+    - name: Capture etcdctl output after etcd health check failure
+      become: yes
+      shell: |
+        {% set _nodes = (all_db_nodes_initial if (all_db_nodes_initial is defined and all_db_nodes_initial is sequence and all_db_nodes_initial is not string) else (all_db_nodes if (all_db_nodes is defined and all_db_nodes is sequence and all_db_nodes is not string) else [])) %}
+        ENDPOINTS="{{ _nodes | map('regex_replace', '^', 'http://') | map('regex_replace', '$', ':2379') | join(',') }}"
+        if [ -z "$ENDPOINTS" ] || [ "$ENDPOINTS" = ":2379" ]; then
+          ENDPOINTS="http://{{ (_nodes[0] if _nodes | length > 0 else '127.0.0.1') }}:2379"
+        fi
+        echo "=== Endpoints checked (all must be healthy) ==="
+        echo "$ENDPOINTS"
+        echo ""
+        echo "=== Per-endpoint connectivity from this host ($(hostname -s)) ==="
+        for ep in $(echo "$ENDPOINTS" | tr ',' ' '); do
+          if curl -s -m 3 "${ep}/health" >/dev/null 2>&1; then
+            echo "  $ep -> reachable"
+          else
+            echo "  $ep -> UNREACHABLE (check firewall/security group: allow 2379 between DB nodes)"
+          fi
+        done
+        echo ""
+        echo "=== etcdctl endpoint health (raw) ==="
+        etcdctl --endpoints="$ENDPOINTS" endpoint health 2>&1 || true
+        echo ""
+        echo "=== etcdctl endpoint status (if available) ==="
+        etcdctl --endpoints="$ENDPOINTS" endpoint status 2>&1 || true
+        echo ""
+        echo "=== Port 2379/2380 on this host ==="
+        ss -tuln 2>/dev/null | grep -E ':2379|:2380' || netstat -tuln 2>/dev/null | grep -E ':2379|:2380' || true
+      run_once: true
+      delegate_to: "{{ _etcd_delegate_to if _etcd_delegate_to is defined else inventory_hostname }}"
+      register: etcd_failure_diag
+      changed_when: false
+      failed_when: false
+
+    - name: Display etcd failure diagnostics
+      debug:
+        msg: "{{ etcd_failure_diag.stdout_lines | default(['(no output)']) }}"
+      run_once: true
+
+    - name: Set etcd fail message with captured diagnostics
+      set_fact:
+        _etcd_fail_msg: "etcd did not become healthy.\n\n--- Captured diagnostics (from {{ _etcd_delegate_to | default(inventory_hostname) }}) ---\n{{ etcd_failure_diag.stdout | default('(no output)') }}\n\n--- Common causes ---\n- Peer port 2380 blocked: journal lines like \"dial tcp <peer-ip>:2380: i/o timeout\" mean etcd cannot reach the other member. Open TCP 2380 (and usually 2379) between all Patroni/etcd nodes in your security group (e.g. AWS: inbound rule from the same SG or each peer /32).\n- Port 2379 (client) must be reachable between nodes for Patroni/etcdctl health checks.\n- etcd listening only on 127.0.0.1: set ETCD_LISTEN_CLIENT_URLS and ETCD_LISTEN_PEER_URLS to include 0.0.0.0 (see /etc/default/etcd).\n- systemd killed etcd during startup: ensure drop-in /etc/systemd/system/etcd.service.d/dbone-timeout.conf exists (TimeoutStartSec=300) after re-running this role.\n- Wrong ETCD_INITIAL_CLUSTER or ETCD_INITIAL_CLUSTER_STATE on one node.\n\nTo skip this check: set extra var patroni_skip_etcd_health_check=true (etcd must be fixed before Patroni will work)."
+      run_once: true
+      when: not (patroni_skip_etcd_health_check is defined and patroni_skip_etcd_health_check | bool)
+
+    - name: Fail with etcd health check message and diagnostics
+      fail:
+        msg: "{{ _etcd_fail_msg }}"
+      run_once: true
+      when: not (patroni_skip_etcd_health_check is defined and patroni_skip_etcd_health_check | bool)
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - (all_db_nodes_initial | default([]) | length > 0) or (all_db_nodes | default([]) | length > 0)
+    - not (patroni_skip_etcd_health_check is defined and patroni_skip_etcd_health_check | bool)
+
+- name: Warn when skipping etcd health check
+  debug:
+    msg: "Skipping etcd health check (patroni_skip_etcd_health_check=true). Ensure etcd is healthy before Patroni starts."
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - (all_db_nodes_initial | default([]) | length > 0) or (all_db_nodes | default([]) | length > 0)
+    - patroni_skip_etcd_health_check is defined
+    - patroni_skip_etcd_health_check | bool
+
+- name: Start and enable Patroni service on PRIMARY nodes first
+  become: yes
+  systemd:
+    name: "{{ patroni_service_name }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: patroni_start_result
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - inventory_hostname in primary_nodes
+
+- name: Wait for PRIMARY to become leader before starting replicas
+  become: yes
+  shell: |
+    REST_PORT="{{ patroni_rest_port | default(8008) }}"
+    PRIMARY_IP="{{ primary_nodes[0] }}"
+    MAX_WAIT=120
+    WAIT_COUNT=0
+    
+    echo "Waiting for primary node ($PRIMARY_IP) to become leader (up to ${MAX_WAIT}s)..."
+    
+    while [ $WAIT_COUNT -lt $MAX_WAIT ]; do
+      # Try to get cluster status from primary
+      RESPONSE=$(curl -s -m 5 "http://${PRIMARY_IP}:${REST_PORT}/leader" 2>/dev/null)
+      
+      if echo "$RESPONSE" | grep -q "running"; then
+        echo "Primary is now the leader and running"
+        exit 0
+      fi
+      
+      # Also check /health endpoint for 200 status
+      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -m 5 "http://${PRIMARY_IP}:${REST_PORT}/health" 2>/dev/null)
+      
+      if [ "$HTTP_STATUS" = "200" ]; then
+        echo "Primary health check passed (status 200)"
+        exit 0
+      fi
+      
+      echo "Waiting for primary to be ready... ($WAIT_COUNT/$MAX_WAIT seconds)"
+      sleep 2
+      WAIT_COUNT=$((WAIT_COUNT + 2))
+    done
+    
+    echo "WARNING: Primary may not be fully ready yet, but proceeding with replica start"
+    exit 0
+  run_once: true
+  # Run this check from the first primary node (which has network access to itself)
+  delegate_to: "{{ primary_nodes[0] }}"
+  changed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - primary_nodes is defined and primary_nodes | length > 0
+    - replica_nodes is defined and replica_nodes | length > 0
+
+- name: Debug - Check if node is a replica
+  debug:
+    msg: |
+      inventory_hostname: {{ inventory_hostname }}
+      ansible_default_ipv4.address: {{ ansible_default_ipv4.address | default('N/A') }}
+      primary_nodes: {{ primary_nodes | default([]) }}
+      replica_nodes: {{ replica_nodes | default([]) }}
+      Is in primary_nodes: {{ (inventory_hostname in primary_nodes) or (ansible_default_ipv4.address in primary_nodes) }}
+      Is in replica_nodes: {{ (inventory_hostname in replica_nodes) or (ansible_default_ipv4.address in replica_nodes) }}
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Clean PostgreSQL data directory on REPLICA nodes before starting Patroni
+  become: yes
+  shell: |
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    NODE_IP="{{ ansible_default_ipv4.address }}"
+    
+    echo "=== Cleaning data directory for replica node: $NODE_IP ==="
+    echo "Data directory: $DATA_DIR"
+    
+    # Stop Patroni if running
+    echo "Stopping Patroni service..."
+    systemctl stop {{ patroni_service_name }} 2>/dev/null || true
+    sleep 2
+    
+    # Kill any remaining PostgreSQL processes
+    echo "Killing any remaining PostgreSQL processes..."
+    pkill -9 -u postgres -f "postgres.*$DATA_DIR" 2>/dev/null || true
+    sleep 1
+    
+    # Always clean data directory for replica nodes on fresh install
+    if [ -d "$DATA_DIR" ]; then
+      echo "Data directory exists, cleaning for fresh replica bootstrap..."
+      
+      # Backup and remove
+      BACKUP_DIR="${DATA_DIR}.backup.$(date +%Y%m%d_%H%M%S)"
+      echo "Moving existing data to backup: $BACKUP_DIR"
+      mv "$DATA_DIR" "$BACKUP_DIR" 2>/dev/null || rm -rf "$DATA_DIR"
+      
+      echo "Data directory cleaned"
+    else
+      echo "Data directory does not exist"
+    fi
+    
+    # Recreate empty directory with proper permissions
+    echo "Creating fresh data directory..."
+    mkdir -p "$DATA_DIR"
+    chown postgres:postgres "$DATA_DIR"
+    chmod 0700 "$DATA_DIR"
+    
+    echo "=== Data directory ready for replica bootstrap ==="
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (inventory_hostname in (replica_nodes | default([]))) or (ansible_default_ipv4.address in (replica_nodes | default([])))
+    - not (import_existing | default(false))
+  changed_when: true
+
+- name: Calculate variables for replica etcd cleanup
+  set_fact:
+    etcd_cleanup_endpoint: "http://{{ etcd_hosts[0].ip | default(primary_nodes[0] | default(ansible_default_ipv4.address | default('127.0.0.1'))) }}:2379"
+    etcd_cleanup_cluster_name: "{{ cluster_name }}"
+    etcd_cleanup_node_name: "{{ ansible_default_ipv4.address | default(inventory_hostname) }}-{{ postgresql_port | default(5432) }}"
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (inventory_hostname in (replica_nodes | default([]))) or (ansible_default_ipv4.address | default('') in (replica_nodes | default([])))
+    - not (import_existing | default(false))
+
+- name: Clean etcd namespace for current cluster (on replica nodes)
+  become: yes
+  shell: "etcdctl --endpoints='{{ etcd_cleanup_endpoint }}' del '/patroni/{{ etcd_cleanup_cluster_name }}/members/{{ etcd_cleanup_node_name }}' 2>/dev/null || echo 'etcd cleanup skipped or completed'"
+  args:
+    executable: /bin/bash
+  run_once: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - etcd_cleanup_endpoint is defined
+    - (inventory_hostname in (replica_nodes | default([]))) or (ansible_default_ipv4.address | default('') in (replica_nodes | default([])))
+    - not (import_existing | default(false))
+  changed_when: true
+  ignore_errors: yes
+  environment:
+    ETCDCTL_API: "3"
+
+- name: Start and enable Patroni service on REPLICA nodes
+  become: yes
+  systemd:
+    name: "{{ patroni_service_name }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: patroni_start_result_replica
+  failed_when: false
+  # Start replicas one at a time to avoid overloading primary with multiple clone requests
+  throttle: 1
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - inventory_hostname in replica_nodes
+
+- name: Wait between replica starts to allow clone to complete
+  pause:
+    seconds: 15
+  throttle: 1
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - inventory_hostname in replica_nodes
+    - replica_nodes | length > 1
+
+- name: Get Patroni service status after start attempt
+  become: yes
+  shell: |
+    systemctl status "{{ patroni_service_name }}" --no-pager -l || true
+  register: patroni_status_after_start
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (patroni_start_result.failed is defined and patroni_start_result.failed) or (patroni_start_result_replica.failed is defined and patroni_start_result_replica.failed)
+
+- name: Get Patroni journal logs after start attempt
+  become: yes
+  shell: |
+    journalctl -u "{{ patroni_service_name }}" -n 100 --no-pager 2>&1 || true
+  register: patroni_journal_after_start
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (patroni_start_result.failed is defined and patroni_start_result.failed) or (patroni_start_result_replica.failed is defined and patroni_start_result_replica.failed)
+
+- name: Check Patroni config file
+  become: yes
+  shell: |
+    echo "=== Patroni config file ==="
+    cat "{{ patroni_config_path | default('/etc/patroni/patroni.yml') }}" 2>/dev/null || echo "Config file not found"
+    echo ""
+    echo "=== Patroni config file permissions ==="
+    ls -la "{{ patroni_config_path | default('/etc/patroni/patroni.yml') }}" 2>/dev/null || echo "Cannot check permissions"
+  register: patroni_config_check
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (patroni_start_result.failed is defined and patroni_start_result.failed) or (patroni_start_result_replica.failed is defined and patroni_start_result_replica.failed)
+
+- name: Display Patroni diagnostics
+  debug:
+    msg: |
+      Patroni service failed to start.
+      
+      Service status:
+      {{ patroni_status_after_start.stdout if patroni_status_after_start.stdout is defined else 'No status available' }}
+      
+      Journal logs:
+      {{ patroni_journal_after_start.stdout if patroni_journal_after_start.stdout is defined else 'No logs available' }}
+      
+      Config file:
+      {{ patroni_config_check.stdout if patroni_config_check.stdout is defined else 'No config info available' }}
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (patroni_start_result.failed is defined and patroni_start_result.failed) or (patroni_start_result_replica.failed is defined and patroni_start_result_replica.failed)
+
+- name: Fail if Patroni service failed to start
+  fail:
+    msg: |
+      Patroni service ({{ patroni_service_name }}) failed to start.
+      
+      Service status:
+      {{ patroni_status_after_start.stdout if patroni_status_after_start.stdout is defined else 'No status available' }}
+      
+      Journal logs:
+      {{ patroni_journal_after_start.stdout if patroni_journal_after_start.stdout is defined else 'No logs available' }}
+      
+      Please check the diagnostics above for details.
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - (patroni_start_result.failed is defined and patroni_start_result.failed) or (patroni_start_result_replica.failed is defined and patroni_start_result_replica.failed)
+
+- name: Wait a few seconds for Patroni service to fully initialize
+  pause:
+    seconds: 5
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Verify Patroni service is actually running after start
+  become: yes
+  shell: |
+    for i in $(seq 1 60); do
+      if systemctl is-active --quiet "{{ patroni_service_name }}"; then
+        echo "Service is active"
+        exit 0
+      fi
+      echo "Waiting for service to become active... ($i/60)"
+      sleep 2
+    done
+    echo "Service failed to become active after 120 seconds"
+    exit 1
+  register: patroni_verify_running
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+# Gather diagnostics if Patroni failed to start
+- name: Gather Patroni diagnostics on failure
+  become: yes
+  shell: |
+    echo "=========================================="
+    echo "PATRONI SERVICE DIAGNOSTICS"
+    echo "=========================================="
+    
+    echo ""
+    echo "=== Patroni Service Status ==="
+    systemctl status {{ patroni_service_name }} 2>&1 || echo "Service status check failed"
+    
+    echo ""
+    echo "=== Patroni Journal Logs (last 50 lines) ==="
+    journalctl -u {{ patroni_service_name }} -n 50 --no-pager 2>&1 || echo "Journal logs not available"
+    
+    echo ""
+    echo "=== Patroni Binary Check ==="
+    if command -v patroni >/dev/null 2>&1; then
+      echo "Patroni binary: $(command -v patroni)"
+      patroni --version 2>&1 || echo "Version check failed"
+    else
+      echo "Patroni binary NOT found in PATH"
+      ls -la /usr/bin/patroni /usr/local/bin/patroni 2>/dev/null || echo "Not in common locations"
+    fi
+    
+    echo ""
+    echo "=== Patroni Configuration ==="
+    if [ -f /etc/patroni/patroni.yml ]; then
+      echo "Config file exists: /etc/patroni/patroni.yml"
+      echo "--- Config content (sanitized) ---"
+      cat /etc/patroni/patroni.yml | grep -v password | head -50
+    else
+      echo "Config file NOT found at /etc/patroni/patroni.yml"
+      ls -la /etc/patroni/ 2>/dev/null || echo "/etc/patroni/ directory does not exist"
+    fi
+    
+    echo ""
+    echo "=== etcd Status ==="
+    systemctl is-active etcd 2>&1 && echo "etcd is ACTIVE" || echo "etcd is NOT ACTIVE"
+    if command -v etcdctl >/dev/null 2>&1; then
+      export ETCDCTL_API=3
+      etcdctl --endpoints=http://127.0.0.1:2379 endpoint health 2>&1 || echo "etcd health check failed"
+    fi
+    
+    echo ""
+    echo "=== PostgreSQL Directories ==="
+    ls -la /var/lib/postgresql/ 2>/dev/null || echo "/var/lib/postgresql/ not found"
+    ls -la /var/run/postgresql/ 2>/dev/null || echo "/var/run/postgresql/ not found"
+    
+    echo ""
+    echo "=== Listening Ports ==="
+    ss -tuln 2>/dev/null | grep -E ':(2379|5432|8008|8080)' || netstat -tuln 2>/dev/null | grep -E ':(2379|5432|8008|8080)' || echo "Port check failed"
+    
+    echo ""
+    echo "=== Python/pip Status ==="
+    python3 --version 2>&1 || echo "python3 not found"
+    pip3 show patroni 2>&1 | head -10 || echo "patroni pip package not found"
+    
+    echo ""
+    echo "=== Systemd Service File ==="
+    if [ -f /etc/systemd/system/patroni.service ]; then
+      echo "Service file exists"
+      cat /etc/systemd/system/patroni.service | head -30
+    else
+      echo "Service file NOT found"
+      ls -la /etc/systemd/system/*patroni* 2>/dev/null || echo "No patroni service files"
+    fi
+    
+    echo ""
+    echo "=========================================="
+  register: patroni_diagnostics
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_verify_running.rc | default(0) != 0
+
+- name: Display Patroni diagnostics
+  debug:
+    msg: "{{ patroni_diagnostics.stdout_lines | default(['No diagnostics available']) }}"
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - patroni_verify_running.rc | default(0) != 0
+
+- name: Attempt to fix and restart Patroni
+  become: yes
+  shell: |
+    echo "Attempting to fix Patroni startup issues..."
+    
+    # 1. Ensure etcd is running
+    systemctl start etcd 2>/dev/null || true
+    sleep 3
+    
+    # 2. Fix permissions
+    chown -R postgres:postgres /var/lib/postgresql 2>/dev/null || true
+    chown -R postgres:postgres /var/run/postgresql 2>/dev/null || true
+    chown -R postgres:postgres /etc/patroni 2>/dev/null || true
+    chmod 700 /var/lib/postgresql 2>/dev/null || true
+    
+    # 3. Ensure config directory exists
+    mkdir -p /etc/patroni 2>/dev/null || true
+    
+    # 4. Reload systemd
+    systemctl daemon-reload
+    
+    # 5. Try to start Patroni again
+    systemctl restart {{ patroni_service_name }} 2>&1 || true
+    sleep 10
+    
+    # 6. Final check
+    if systemctl is-active --quiet {{ patroni_service_name }}; then
+      echo "SUCCESS: Patroni is now running after fix"
+      exit 0
+    else
+      echo "FAILED: Patroni still not running"
+      systemctl status {{ patroni_service_name }} 2>&1 || true
+      exit 1
+    fi
+  register: patroni_fix_attempt
+  changed_when: false
+  failed_when: false
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - patroni_verify_running.rc | default(0) != 0
+
+- name: Final Patroni service check
+  become: yes
+  shell: |
+    if systemctl is-active --quiet "{{ patroni_service_name }}"; then
+      echo "Patroni is running"
+      exit 0
+    else
+      echo "Patroni is NOT running"
+      exit 1
+    fi
+  register: patroni_final_check
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Fail if Patroni is not running after all attempts
+  fail:
+    msg: |
+      ❌ Patroni service failed to start after multiple attempts.
+      
+      Diagnostics have been gathered above. Common issues:
+      1. etcd not running or not accessible
+      2. PostgreSQL data directory permissions
+      3. Patroni configuration errors
+      4. Missing Python dependencies
+      
+      Please check the diagnostics output for details.
+      
+      To manually debug, SSH to the node and run:
+        sudo journalctl -u patroni -f
+        sudo systemctl status patroni
+        sudo cat /etc/patroni/patroni.yml
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - patroni_final_check.rc | default(0) != 0
+
+- name: Check if Patroni REST API port is listening
+  shell: |
+    PORT="{{ patroni_rest_port }}"
+    for i in $(seq 1 30); do
+      PORT_LISTENING=false
+      if ss -tuln 2>/dev/null | grep -qE ":${PORT}[[:space:]]"; then
+        PORT_LISTENING=true
+      elif netstat -tuln 2>/dev/null | grep -qE ":${PORT}[[:space:]]"; then
+        PORT_LISTENING=true
+      elif lsof -i :${PORT} 2>/dev/null | grep -q LISTEN; then
+        PORT_LISTENING=true
+      fi
+      if [ "$PORT_LISTENING" = "true" ]; then
+        echo "Port ${PORT} is listening"
+        exit 0
+      fi
+      echo "Waiting for port ${PORT} to start listening... ($i/30)"
+      sleep 1
+    done
+    echo "Port ${PORT} failed to start listening"
+    echo "=== Current listening ports ==="
+    ss -tuln 2>/dev/null | grep -E ':(800[0-9]|543[0-9])' || netstat -tuln 2>/dev/null | grep -E ':(800[0-9]|543[0-9])' || echo "No matching ports found"
+    exit 1
+  register: patroni_port_check
+  changed_when: false
+  failed_when: patroni_port_check.rc != 0
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Set PostgreSQL postgres user password (if PostgreSQL is running)
+  become: yes
+  shell: |
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    PG_PORT={{ postgresql_port | default(5432) }}
+    SOCKET_DIR="/var/run/postgresql"
+    POSTGRES_PASSWORD='{{ postgres_password | default(node_config.db_password | default('postgres')) }}'
+    REPL_PASSWORD='{{ replication_password | default(node_config.replication_password | default(postgres_password | default(node_config.db_password | default('postgres')))) }}'
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    PG_HBA_FILE="$DATA_DIR/pg_hba.conf"
+    
+    # Wait for PostgreSQL to be ready (max 30 seconds)
+    for i in $(seq 1 30); do
+      if sudo -u postgres $PG_BIN/pg_isready -h localhost -p $PG_PORT -U postgres >/dev/null 2>&1 || \
+         sudo -u postgres $PG_BIN/pg_isready -h /var/run/postgresql -p $PG_PORT -U postgres >/dev/null 2>&1; then
+        echo "PostgreSQL is ready"
+        break
+      fi
+      echo "Waiting for PostgreSQL to be ready... ($i/30)"
+      sleep 1
+    done
+    
+    # Check if PostgreSQL is in recovery mode
+    RECOVERY_STATUS=$(sudo -u postgres $PG_BIN/psql -h "$SOCKET_DIR" -p $PG_PORT -U postgres -d postgres -t -c "SELECT pg_is_in_recovery();" 2>/dev/null | tr -d ' \n' || echo "error")
+    
+    if [ "$RECOVERY_STATUS" = "t" ] || [ "$RECOVERY_STATUS" = "true" ]; then
+      echo "⚠️  PostgreSQL is in recovery mode (read-only)"
+      echo "⚠️  Cannot set password in read-only mode, but Patroni needs password for TCP/IP connections"
+      echo "⚠️  Ensuring pg_hba.conf allows both unix socket and localhost TCP/IP connections (trust) for Patroni..."
+      
+      # Ensure pg_hba.conf has local entry for unix socket connections (trust)
+      # AND localhost TCP/IP entry (trust) - Patroni may use TCP/IP even when unix socket is available
+      if [ -f "$PG_HBA_FILE" ]; then
+        PG_HBA_UPDATED=0
+        
+        # Check if local entry already exists
+        if ! grep -q "^local.*all.*all.*trust" "$PG_HBA_FILE"; then
+          echo "Adding local entry to pg_hba.conf for unix socket connections..."
+          # Add local entry at the beginning (before host entries)
+          sudo -u postgres sed -i '1i local   all             all                                     trust' "$PG_HBA_FILE"
+          PG_HBA_UPDATED=1
+        else
+          echo "✅ Local trust entry already exists in pg_hba.conf"
+        fi
+        
+        # Check if localhost TCP/IP entry exists (for Patroni TCP/IP connections)
+        if ! grep -q "^host.*all.*all.*127.0.0.1/32.*trust" "$PG_HBA_FILE" && ! grep -q "^host.*all.*all.*localhost.*trust" "$PG_HBA_FILE"; then
+          echo "Adding localhost TCP/IP entry to pg_hba.conf for Patroni connections..."
+          # Add localhost entry after local entry but before other host entries
+          # Find the line number of first 'host' entry
+          FIRST_HOST_LINE=$(grep -n "^host" "$PG_HBA_FILE" | head -1 | cut -d: -f1)
+          if [ -n "$FIRST_HOST_LINE" ]; then
+            # Insert before first host entry
+            sudo -u postgres sed -i "${FIRST_HOST_LINE}i host    all             all             127.0.0.1/32            trust" "$PG_HBA_FILE"
+          else
+            # If no host entry, add at the end
+            echo "host    all             all             127.0.0.1/32            trust" | sudo -u postgres tee -a "$PG_HBA_FILE" > /dev/null
+          fi
+          PG_HBA_UPDATED=1
+        else
+          echo "✅ Localhost TCP/IP trust entry already exists in pg_hba.conf"
+        fi
+
+        add_replication_entry() {
+          local entry="$1"
+          local pattern="$2"
+          if ! grep -q "$pattern" "$PG_HBA_FILE"; then
+            echo "Adding $entry to pg_hba.conf for local replication access..."
+            local first_host_line
+            first_host_line=$(grep -n "^host" "$PG_HBA_FILE" | head -1 | cut -d: -f1)
+            if [ -n "$first_host_line" ]; then
+              sudo -u postgres sed -i "${first_host_line}i ${entry}" "$PG_HBA_FILE"
+            else
+              echo "$entry" | sudo -u postgres tee -a "$PG_HBA_FILE" > /dev/null
+            fi
+            PG_HBA_UPDATED=1
+          else
+            echo "✅ Replication entry already exists: $entry"
+          fi
+        }
+
+        add_replication_entry "host    replication     postgres        127.0.0.1/32            md5" "^host.*replication.*postgres.*127\.0\.0\.1/32"
+        add_replication_entry "host    replication     postgres        ::1/128                 md5" "^host.*replication.*postgres.*::1/128"
+        add_replication_entry "host    replication     replicator      127.0.0.1/32            md5" "^host.*replication.*replicator.*127\.0\.0\.1/32"
+        add_replication_entry "host    replication     replicator      ::1/128                 md5" "^host.*replication.*replicator.*::1/128"
+        
+        # Reload PostgreSQL configuration if we made changes
+        if [ $PG_HBA_UPDATED -eq 1 ]; then
+          echo "Reloading PostgreSQL configuration to apply pg_hba.conf changes..."
+          sudo -u postgres $PG_BIN/pg_ctl reload -D "$DATA_DIR" 2>&1 || echo "Failed to reload, but continuing..."
+        fi
+      fi
+      
+      echo "⚠️  Password will be set when node exits recovery mode (becomes primary)"
+      echo "⚠️  Patroni can connect via unix socket (trust) or localhost TCP/IP (trust) until then"
+      exit 0
+    fi
+    
+    echo "PostgreSQL is not in recovery mode, setting passwords..."
+    
+    # Set password for postgres user using unix socket (no password required)
+    # Use sudo -u postgres to run psql as postgres user
+    # Try different connection methods, but check for read-only errors
+    PASSWORD_SET=0
+    for CONN_METHOD in "-h $SOCKET_DIR" "-h localhost" ""; do
+      RESULT=$(sudo -u postgres $PG_BIN/psql $CONN_METHOD -p $PG_PORT -U postgres -d postgres -c "ALTER USER postgres WITH PASSWORD '$POSTGRES_PASSWORD';" 2>&1)
+      if [ $? -eq 0 ] && ! echo "$RESULT" | grep -q "read-only transaction"; then
+        echo "✅ Successfully set password for postgres user"
+        PASSWORD_SET=1
+        break
+      elif echo "$RESULT" | grep -q "read-only transaction"; then
+        echo "⚠️  PostgreSQL is in read-only mode, skipping password setup"
+        echo "⚠️  Patroni will set passwords during bootstrap"
+        exit 0
+      fi
+    done
+    
+    if [ $PASSWORD_SET -eq 0 ]; then
+      echo "⚠️  Failed to set password for postgres user, but continuing..."
+    fi
+    
+    # Set password for replicator user if it exists, or create it
+    REPL_SET=0
+    for CONN_METHOD in "-h $SOCKET_DIR" "-h localhost" ""; do
+      RESULT=$(sudo -u postgres $PG_BIN/psql $CONN_METHOD -p $PG_PORT -U postgres -d postgres -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'replicator') THEN CREATE USER replicator WITH REPLICATION PASSWORD '$REPL_PASSWORD'; ELSE ALTER USER replicator WITH PASSWORD '$REPL_PASSWORD'; END IF; END \$\$;" 2>&1)
+      if [ $? -eq 0 ] && ! echo "$RESULT" | grep -q "read-only transaction"; then
+        echo "✅ Successfully set password for replicator user"
+        REPL_SET=1
+        break
+      elif echo "$RESULT" | grep -q "read-only transaction"; then
+        echo "⚠️  PostgreSQL is in read-only mode, skipping replicator password setup"
+        echo "⚠️  Patroni will set passwords during bootstrap"
+        exit 0
+      fi
+    done
+    
+    if [ $REPL_SET -eq 0 ] && [ $PASSWORD_SET -eq 1 ]; then
+      echo "⚠️  Failed to set password for replicator user, but continuing..."
+    fi
+    
+    if [ $PASSWORD_SET -eq 1 ] || [ $REPL_SET -eq 1 ]; then
+      echo "✅ Successfully set passwords for postgres and replicator users"
+    fi
+  register: set_postgres_password
+  changed_when: set_postgres_password.rc == 0
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - not (import_existing | default(false))
+  ignore_errors: yes
+
+- name: Check Patroni service status before health check
+  become: yes
+  shell: |
+    echo "=== Service Status ==="
+    systemctl status "{{ patroni_service_name }}" --no-pager -l || true
+    echo ""
+    echo "=== Service is-active ==="
+    systemctl is-active "{{ patroni_service_name }}" || echo "inactive"
+    echo ""
+    echo "=== Service is-enabled ==="
+    systemctl is-enabled "{{ patroni_service_name }}" || echo "not-enabled"
+  register: patroni_pre_health_status
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Check Patroni REST API port before health check
+  shell: |
+    echo "=== Checking REST API port {{ patroni_rest_port }} ==="
+    ss -tuln | grep -E ':{{ patroni_rest_port }}[[:space:]]' || \
+    netstat -tuln 2>/dev/null | grep -E ':{{ patroni_rest_port }}[[:space:]]' || \
+    lsof -i :{{ patroni_rest_port }} 2>/dev/null || echo "Port {{ patroni_rest_port }} not listening"
+    echo ""
+    echo "=== All processes listening on ports 8000-8010 ==="
+    ss -tuln | grep -E ':(800[0-9]|8010)' || netstat -tuln 2>/dev/null | grep -E ':(800[0-9]|8010)' || echo "No processes found"
+    echo ""
+    echo "=== Patroni process check ==="
+    ps aux | grep -E '[p]atroni' || echo "No Patroni process found"
+  register: patroni_rest_port_check
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Get recent Patroni logs before health check
+  become: yes
+  shell: |
+    journalctl -u "{{ patroni_service_name }}" -n 50 --no-pager 2>&1 | tail -30 || echo "No logs available"
+  register: patroni_pre_health_logs
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Display pre-health-check diagnostics
+  debug:
+    msg: |
+      Pre-health-check diagnostics:
+      
+      Service Status:
+      {{ patroni_pre_health_status.stdout if patroni_pre_health_status.stdout is defined else 'Not available' }}
+      
+      REST API Port ({{ patroni_rest_port }}) Check:
+      {{ patroni_rest_port_check.stdout if patroni_rest_port_check.stdout is defined else 'Not available' }}
+      
+      Recent Logs:
+      {{ patroni_pre_health_logs.stdout if patroni_pre_health_logs.stdout is defined else 'Not available' }}
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Wait for Patroni to be ready
+  uri:
+    url: "http://{{ ansible_default_ipv4.address }}:{{ patroni_rest_port }}/health"
+    method: GET
+    status_code: 200
+    timeout: 15
+  register: patroni_health
+  until: patroni_health.status == 200
+  retries: "{{ patroni_health_check_retries | default(120) }}"
+  delay: "{{ patroni_health_check_delay | default(8) }}"
+  failed_when: false
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Get Patroni /health response body (reason for 503)
+  become: yes
+  shell: |
+    echo "=== Patroni /health response (raw) ==="
+    curl -s -m 5 "http://127.0.0.1:{{ patroni_rest_port }}/health" 2>/dev/null || echo "curl failed"
+    echo ""
+    echo "=== Patroni /master response ==="
+    curl -s -m 5 "http://127.0.0.1:{{ patroni_rest_port }}/master" 2>/dev/null || echo "curl failed"
+  register: patroni_health_response
+  changed_when: false
+  failed_when: false
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - patroni_health.status is defined
+    - patroni_health.status != 200
+
+- name: Get diagnostics if health check failed
+  become: yes
+  shell: |
+    echo "=== Service Status ==="
+    systemctl status "{{ patroni_service_name }}" --no-pager -l || true
+    echo ""
+    echo "=== Service is-active ==="
+    systemctl is-active "{{ patroni_service_name }}" || echo "inactive"
+    echo ""
+    echo "=== Service is-failed ==="
+    systemctl is-failed "{{ patroni_service_name }}" || echo "not-failed"
+    echo ""
+    echo "=== Recent Logs (last 100 lines) ==="
+    journalctl -u "{{ patroni_service_name }}" -n 100 --no-pager 2>&1 || true
+    echo ""
+    echo "=== Patroni process check ==="
+    ps aux | grep -E '[p]atroni' || echo "No Patroni process found"
+    echo ""
+    echo "=== REST API Port Check ({{ patroni_rest_port }}) ==="
+    ss -tuln | grep -E ':{{ patroni_rest_port }}[[:space:]]' || netstat -tuln 2>/dev/null | grep -E ':{{ patroni_rest_port }}[[:space:]]' || lsof -i :{{ patroni_rest_port }} 2>/dev/null || echo "Port {{ patroni_rest_port }} not listening"
+    echo ""
+    echo "=== PostgreSQL Port Check ({{ postgresql_port | default(5432) }}) ==="
+    ss -tuln | grep -E ':{{ postgresql_port | default(5432) }}[[:space:]]' || netstat -tuln 2>/dev/null | grep -E ':{{ postgresql_port | default(5432) }}[[:space:]]' || lsof -i :{{ postgresql_port | default(5432) }} 2>/dev/null || echo "Port {{ postgresql_port | default(5432) }} not listening"
+    echo ""
+    echo "=== Patroni Config File ==="
+    if [ -f "{{ patroni_config_path | default('/etc/patroni/patroni.yml') }}" ]; then
+      echo "Config file exists:"
+      ls -la "{{ patroni_config_path | default('/etc/patroni/patroni.yml') }}"
+      echo ""
+      echo "Config file content (first 50 lines):"
+      head -50 "{{ patroni_config_path | default('/etc/patroni/patroni.yml') }}" || echo "Cannot read config file"
+    else
+      echo "Config file NOT found: {{ patroni_config_path | default('/etc/patroni/patroni.yml') }}"
+    fi
+    echo ""
+    echo "=== etcd connectivity check ==="
+    {% set _pn = primary_nodes if (primary_nodes is defined and primary_nodes is sequence and primary_nodes is not string) else ([primary_nodes] if primary_nodes is defined else []) %}
+    {% set raw_etcd_hosts = etcd_hosts | default(_pn) %}
+    {% if raw_etcd_hosts is string %}
+    {% set raw_etcd_hosts = [raw_etcd_hosts] %}
+    {% elif raw_etcd_hosts is not sequence or raw_etcd_hosts is number %}
+    {% set raw_etcd_hosts = [raw_etcd_hosts] if raw_etcd_hosts is defined else [] %}
+    {% endif %}
+    {% if raw_etcd_hosts | length == 0 %}
+    {% set raw_etcd_hosts = [ansible_default_ipv4.address] %}
+    {% endif %}
+    {% for host in raw_etcd_hosts %}
+    {% set host_ip = host if host is string else (host.ip if host.ip is defined else '') %}
+    {% if host_ip %}
+    echo "Testing etcd connection to {{ host_ip }}:2379..."
+    timeout 2 bash -c "echo > /dev/tcp/{{ host_ip }}/2379" 2>/dev/null && echo "✓ {{ host_ip }}:2379 is reachable" || echo "✗ {{ host_ip }}:2379 is NOT reachable"
+    {% endif %}
+    {% endfor %}
+  register: patroni_health_failure_diagnostics
+  changed_when: false
+  failed_when: false
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_health.status is defined
+    - patroni_health.status != 200
+
+- name: Display health check failure diagnostics
+  debug:
+    msg: |
+      Patroni health check FAILED!
+      
+      Health check URL: http://{{ ansible_default_ipv4.address }}:{{ patroni_rest_port }}/health
+      Status code: {{ patroni_health.status if patroni_health.status is defined else 'Unknown' }}
+      Error: {{ patroni_health.msg if patroni_health.msg is defined else 'Unknown error' }}
+      
+      {% if patroni_health.status is defined and patroni_health.status == 503 %}
+      503 = Service Unavailable: Patroni is running but PostgreSQL is not ready.
+      Common causes: PostgreSQL failed to start (check extensions – timescaledb, citus, postgis, etc. may need extra packages);
+      etcd unreachable from this node (check port 2379 between nodes); or replica not in sync yet.
+      {% endif %}
+      
+      Patroni API response:
+      {{ patroni_health_response.stdout if patroni_health_response.stdout is defined else 'Not captured' }}
+      
+      Full Diagnostics:
+      {{ patroni_health_failure_diagnostics.stdout if patroni_health_failure_diagnostics.stdout is defined else 'No diagnostics available' }}
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_health.status is defined
+    - patroni_health.status != 200
+
+- name: Fail if health check failed
+  fail:
+    msg: |
+      Patroni health check failed after {{ patroni_health_check_retries | default(120) }} retries.
+      
+      Health check URL: http://{{ ansible_default_ipv4.address }}:{{ patroni_rest_port }}/health
+      Status: {{ patroni_health.status if patroni_health.status is defined else 'Unknown' }}
+      Error: {{ patroni_health.msg if patroni_health.msg is defined else 'Unknown error' }}
+      
+      If Status is 503: Patroni is up but PostgreSQL is not ready.
+      On EACH node ({{ ansible_default_ipv4.address }} and other DB nodes), run:
+        sudo bash config-ansible/scripts/patroni_503_diagnostics.sh 8008 5432
+      Or manually: journalctl -u patroni -n 200; systemctl status etcd; etcdctl --endpoints=http://127.0.0.1:2379 endpoint health
+      Ensure port 2379 (etcd) is open between all DB nodes. Re-run the play with -vvv to see "Patroni API response" and "Full Diagnostics" above.
+  when: 
+    - ansible_facts['system'] != "Darwin"
+    - patroni_health.status is defined
+    - patroni_health.status != 200
+
+- name: Verify Patroni service is running
+  become: yes
+  shell: |
+    systemctl is-active "{{ patroni_service_name }}" || exit 1
+  register: patroni_service_active
+  failed_when: patroni_service_active.rc != 0
+  when: ansible_facts['system'] != "Darwin"
+
+# ============================================
+# ENSURE CONFIG_FILE STAYS IN DATA DIRECTORY
+# ============================================
+# Prevent PostgreSQL from using /etc/postgresql/ config after restart
+# This ensures config_file remains in data directory as configured in Patroni
+
+- name: Check if /etc/postgresql config directory exists
+  become: yes
+  stat:
+    path: "/etc/postgresql/{{ postgresql_version | default('14') }}/main"
+  register: etc_postgresql_config_dir
+  when: ansible_facts['system'] != "Darwin"
+
+- name: Remove or backup postgresql.conf from /etc/postgresql if it exists
+  become: yes
+  shell: |
+    ETC_CONFIG_DIR="/etc/postgresql/{{ postgresql_version | default('14') }}/main"
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    
+    # If /etc/postgresql config exists, backup and remove it to prevent interference
+    if [ -f "$ETC_CONFIG_DIR/postgresql.conf" ]; then
+      echo "Found postgresql.conf in /etc/postgresql, backing up and removing..."
+      BACKUP_DIR="$ETC_CONFIG_DIR.backup.$(date +%Y%m%d_%H%M%S)"
+      mkdir -p "$BACKUP_DIR"
+      mv "$ETC_CONFIG_DIR"/* "$BACKUP_DIR/" 2>/dev/null || true
+      rm -rf "$ETC_CONFIG_DIR"
+      echo "Config directory backed up to: $BACKUP_DIR"
+    fi
+    
+    # Remove any symlinks that might point to /etc/postgresql
+    if [ -L "$DATA_DIR/postgresql.conf" ]; then
+      LINK_TARGET=$(readlink "$DATA_DIR/postgresql.conf")
+      if echo "$LINK_TARGET" | grep -q "/etc/postgresql"; then
+        echo "Removing symlink from data directory to /etc/postgresql"
+        rm -f "$DATA_DIR/postgresql.conf"
+      fi
+    fi
+    
+    # Ensure postgresql.conf exists in data directory (Patroni will manage it)
+    if [ ! -f "$DATA_DIR/postgresql.conf" ] && [ -f "$DATA_DIR/PG_VERSION" ]; then
+      echo "postgresql.conf missing in data directory, creating minimal config..."
+      sudo -u postgres touch "$DATA_DIR/postgresql.conf"
+      sudo -u postgres chmod 0600 "$DATA_DIR/postgresql.conf"
+    fi
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - etc_postgresql_config_dir.stat.exists is defined and etc_postgresql_config_dir.stat.exists
+  register: remove_etc_config
+  changed_when: remove_etc_config.rc == 0
+
+- name: Ensure postgresql.conf is in data directory (not /etc/postgresql)
+  become: yes
+  shell: |
+    DATA_DIR="{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    PG_PORT={{ postgresql_port | default(5432) }}
+    
+    # Wait for PostgreSQL to be ready
+    for i in $(seq 1 30); do
+      if sudo -u postgres $PG_BIN/pg_isready -h /var/run/postgresql -p $PG_PORT -U postgres >/dev/null 2>&1; then
+        break
+      fi
+      sleep 2
+    done
+    
+    # Get current config_file location from PostgreSQL
+    CURRENT_CONFIG=$(sudo -u postgres $PG_BIN/psql -h /var/run/postgresql -p $PG_PORT -U postgres -d postgres -t -c "SHOW config_file;" 2>/dev/null | xargs)
+    
+    if [ -n "$CURRENT_CONFIG" ]; then
+      echo "Current config_file: $CURRENT_CONFIG"
+      EXPECTED_CONFIG="$DATA_DIR/postgresql.conf"
+      
+      # If config_file is not in data directory, force it via ALTER SYSTEM
+      if [ "$CURRENT_CONFIG" != "$EXPECTED_CONFIG" ]; then
+        echo "Config file is not in data directory, forcing update..."
+        sudo -u postgres $PG_BIN/psql -h /var/run/postgresql -p $PG_PORT -U postgres -d postgres -c "ALTER SYSTEM SET config_file = '$EXPECTED_CONFIG';" 2>/dev/null || true
+        echo "Updated config_file setting to: $EXPECTED_CONFIG"
+        echo "Note: PostgreSQL restart may be required for this to take effect"
+      else
+        echo "Config file is already in data directory: $EXPECTED_CONFIG"
+      fi
+    fi
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - patroni_service_active is defined and patroni_service_active.rc == 0
+  register: ensure_config_in_data_dir
+  changed_when: "'Updated config_file' in ensure_config_in_data_dir.stdout"
+  failed_when: false
+
+# ============================================
+# SSL CONFIGURATION
+# ============================================
+- name: Create SSL directory for PostgreSQL
+  become: yes
+  file:
+    path: /var/lib/postgresql/ssl
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - (enable_ssl | default(false, true)) | bool
+
+- name: Generate self-signed SSL certificate (if SSL enabled and no cert exists)
+  become: yes
+  openssl_certificate:
+    path: /var/lib/postgresql/ssl/server.crt
+    privatekey_path: /var/lib/postgresql/ssl/server.key
+    common_name: "{{ inventory_hostname }}"
+    valid_in: 365
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - (enable_ssl | default(false, true)) | bool
+    - not (lookup('file', '/var/lib/postgresql/ssl/server.crt', errors='ignore') | default('') | length > 0)
+
+- name: Create CA certificate (copy server cert as CA for self-signed)
+  become: yes
+  copy:
+    src: /var/lib/postgresql/ssl/server.crt
+    dest: /var/lib/postgresql/ssl/ca.crt
+    remote_src: yes
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - (enable_ssl | default(false, true)) | bool
+    - not (lookup('file', '/var/lib/postgresql/ssl/ca.crt', errors='ignore') | default('') | length > 0)
+
+# ============================================
+# POSTGRESQL EXTENSIONS
+# ============================================
+- name: Wait for PostgreSQL to be ready before installing extensions
+  become: yes
+  shell: |
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    PG_PORT={{ postgresql_port | default(5432) }}
+    SOCKET_DIR="/var/run/postgresql"
+    POSTGRES_PASSWORD='{{ postgres_password | default(node_config.db_password | default('postgres')) }}'
+    
+    # Wait for PostgreSQL to be ready
+    for i in $(seq 1 30); do
+      if sudo -u postgres $PG_BIN/pg_isready -h "$SOCKET_DIR" -p $PG_PORT -U postgres >/dev/null 2>&1; then
+        echo "PostgreSQL is ready"
+        exit 0
+      fi
+      echo "Waiting for PostgreSQL to be ready... ($i/30)"
+      sleep 2
+    done
+    exit 1
+  register: pg_ready_check
+  failed_when: pg_ready_check.rc != 0
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - extensions | default([]) | length > 0
+
+- name: Install PostgreSQL extensions
+  become: yes
+  shell: |
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    PG_PORT={{ postgresql_port | default(5432) }}
+    SOCKET_DIR="/var/run/postgresql"
+    POSTGRES_PASSWORD='{{ postgres_password | default(node_config.db_password | default('postgres')) }}'
+    
+    # Change to a directory that postgres user can access (avoid permission denied)
+    cd /tmp || cd /var/lib/postgresql || cd /
+    
+    # Install each extension
+    {% for ext in extensions | default([]) %}
+    echo "Installing extension: {{ ext }}"
+    # Handle extensions with dashes (like uuid-ossp) by quoting them
+    {% if '-' in ext %}
+    sudo -u postgres $PG_BIN/psql -h "$SOCKET_DIR" -p $PG_PORT -U postgres -d postgres -c 'CREATE EXTENSION IF NOT EXISTS "{{ ext }}";' 2>&1 || echo "Failed to install {{ ext }} (may already exist or not available)"
+    {% else %}
+    sudo -u postgres $PG_BIN/psql -h "$SOCKET_DIR" -p $PG_PORT -U postgres -d postgres -c "CREATE EXTENSION IF NOT EXISTS {{ ext }};" 2>&1 || echo "Failed to install {{ ext }} (may already exist or not available)"
+    {% endif %}
+    {% endfor %}
+    
+    echo "Extension installation completed"
+  register: install_extensions
+  changed_when: install_extensions.rc == 0
+  failed_when: false
+  when:
+    - ansible_facts['system'] != "Darwin"
+    - extensions | default([]) | length > 0
+
+- name: Verify PostgreSQL port is listening
+  shell: |
+    ss -tuln | grep -E ':{{ postgresql_port | default(5432) }}[[:space:]]' || \
+    netstat -tuln 2>/dev/null | grep -E ':{{ postgresql_port | default(5432) }}[[:space:]]' || \
+    lsof -i :{{ postgresql_port | default(5432) }} 2>/dev/null || exit 1
+  register: postgres_port_check
+  failed_when: postgres_port_check.rc != 0
+  when: ansible_facts['system'] != "Darwin"
+
+# Note: listen_addresses is configured via Patroni template (patroni.yml.j2)
+# Do NOT use ALTER SYSTEM to change it as it conflicts with Patroni management
+
+# ============================================
+# PROMETHEUS EXPORTERS (Final Verification)
+# ============================================
+# Verify and re-configure exporters after Patroni is fully operational
+# This ensures postgres_exporter can connect properly to the running PostgreSQL
+- name: Verify and reconfigure prometheus_exporters after Patroni setup
+  ansible.builtin.include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: true
+    prometheus_exporter_install_haproxy: false
+    node_exporter_enable_systemd_collector: true
+    node_exporter_systemd_unit_include: "^(postgresql|patroni|etcd|node_exporter|prometheus-node-exporter|postgres_exporter|prometheus-postgres-exporter)\\.service$"
+    postgres_exporter_data_source: "postgresql://postgres:{{ postgres_password | default(node_config.db_password | default('postgres')) }}@localhost:{{ postgresql_port | default(5432) }}/postgres?sslmode=disable"
+  when:
+    - ansible_facts['system'] != "Darwin"
+  ignore_errors: yes

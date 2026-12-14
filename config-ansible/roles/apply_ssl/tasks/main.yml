@@ -1,0 +1,20 @@
+---
+# Apply SSL/TLS configuration to PostgreSQL or MySQL-family nodes.
+# Set ssl_engine: postgresql | mysql (default postgresql).
+
+- name: Display SSL configuration
+  debug:
+    msg: |
+      Applying SSL Configuration:
+        Engine: {{ ssl_engine | default('postgresql') }}
+        SSL mode: {{ ssl_mode | default('require') }}
+        Min TLS version: {{ min_tls_version | default('TLSv1.2') }}
+        Require client cert: {{ require_client_cert | default(false) }}
+
+- name: Include PostgreSQL SSL tasks
+  include_tasks: postgresql.yml
+  when: (ssl_engine | default('postgresql') | lower) in ['postgresql', 'postgres', 'pgsql', 'timescaledb', 'pgedge']
+
+- name: Include MySQL-family SSL tasks
+  include_tasks: mysql.yml
+  when: (ssl_engine | default('postgresql') | lower) in ['mysql', 'mariadb', 'percona', 'galera']

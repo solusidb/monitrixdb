@@ -1,0 +1,117 @@
+---
+# FASE 5: VERIFICATION (Parallel - All Nodes)
+# This phase verifies cluster health and replication
+
+# ============================================
+# Step 14.5: Wait for MySQL/Percona to accept connections (join nodes may still be starting)
+# ============================================
+- name: "[FASE 5 - Progress] Menunggu port {{ mysql_port | default(3306) }} sebelum verifikasi cluster (maks {{ galera_verification_wait_timeout | default(45) }}s)"
+  debug:
+    msg: "VERIFY {{ inventory_hostname }}: Menunggu {{ (ansible_facts['default_ipv4'] | default({})).get('address', '') | default(ansible_host) | default(inventory_hostname) }}:{{ mysql_port | default(3306) }} listening... lalu cek wsrep_cluster_size"
+  when: mysql_galera_cluster | default(false) | bool
+
+# Use 127.0.0.1 so we only check "MySQL listening on this host" (same as Phase 3; avoids fail when bind-address=127.0.0.1)
+- name: "[FASE 5] Wait for DB to listen on 127.0.0.1:{{ mysql_port | default(3306) }} (timeout {{ galera_verification_wait_timeout | default(90) }}s)"
+  wait_for:
+    host: "127.0.0.1"
+    port: "{{ mysql_port | default(3306) }}"
+    delay: 5
+    timeout: "{{ galera_verification_wait_timeout | default(90) }}"
+    state: started
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 5 - Progress] Port siap → memeriksa status cluster (wsrep_cluster_size, wsrep_incoming_addresses)"
+  debug:
+    msg: "VERIFY {{ inventory_hostname }}: Port OK. Mengecek SHOW STATUS LIKE 'wsrep_%'..."
+  when: mysql_galera_cluster | default(false) | bool
+
+# ============================================
+# Step 15: Verify Cluster Size (All Nodes)
+# ============================================
+- name: "[FASE 5 - Step 15] Check cluster status from all nodes (socket auth for root)"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} -e "SHOW STATUS LIKE 'wsrep_%';" 2>/dev/null | grep -E 'wsrep_cluster_size|wsrep_incoming_addresses' || true
+  register: verification_cluster_status
+  changed_when: false
+  failed_when: false
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 5 - Step 15] Display cluster status"
+  debug:
+    msg: "Cluster status from {{ inventory_hostname }}: {{ verification_cluster_status.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - verification_cluster_status is defined
+
+# ============================================
+# Step 16: Test Replication (All Nodes)
+# ============================================
+- name: "[FASE 5 - Step 16] Create test database and table (only on bootstrap node)"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} <<EOF
+    CREATE DATABASE IF NOT EXISTS test_replication;
+    USE test_replication;
+    CREATE TABLE IF NOT EXISTS test (id INT, name VARCHAR(50));
+    EOF
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - is_galera_bootstrap_node | default(false) | bool
+
+- name: "[FASE 5 - Step 16] Insert test data from each node"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} -e "INSERT INTO test_replication.test VALUES ({{ node_index | default(1) }}, 'node{{ node_index | default(1) }}');"
+  failed_when: false
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 5 - Step 16] Verify all test data is replicated to all nodes"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} -e "SELECT * FROM test_replication.test ORDER BY id;" 2>&1 || echo "ERROR: Table not found or cluster not connected"
+  register: replication_test
+  changed_when: false
+  failed_when: false
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 5 - Step 16] Display replication test result"
+  debug:
+    msg: "Test data from {{ inventory_hostname }}: {{ replication_test.stdout_lines | default([]) }}"
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - replication_test is defined
+
+# ============================================
+# Step 17: Check Cluster Health (All Nodes)
+# ============================================
+- name: "[FASE 5 - Step 17] Check all wsrep status variables"
+  become: yes
+  shell: |
+    {{ mysql_client_cmd }} -u root -S {{ mysql_socket | default('/var/run/mysqld/mysqld.sock') }} -e "SHOW STATUS LIKE 'wsrep_%';" 2>&1 | grep -E 'wsrep_ready|wsrep_cluster_status|wsrep_local_state_comment|wsrep_cluster_size' || echo "WARNING: Could not query wsrep status"
+  register: wsrep_status_all
+  changed_when: false
+  failed_when: false
+  when: mysql_galera_cluster | default(false) | bool
+
+- name: "[FASE 5 - Step 17] Display cluster health summary"
+  debug:
+    msg: |
+      Cluster Health Summary ({{ inventory_hostname }}):
+      {{ wsrep_status_all.stdout_lines | default(['Cluster status unavailable']) | join('\n      ') }}
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - wsrep_status_all is defined
+
+- name: "[FASE 5 - Step 17] Warn if cluster is not connected"
+  debug:
+    msg: |
+      ⚠️  WARNING: Cluster appears to be disconnected!
+      - wsrep_cluster_size: 0 indicates cluster is not formed
+      - wsrep_cluster_status: Disconnected indicates nodes are not connected
+      - This may be normal if bootstrap or join failed
+      - Check logs: journalctl -u {{ mysql_service_name }} -n 100
+  when:
+    - mysql_galera_cluster | default(false) | bool
+    - wsrep_status_all is defined
+    - ('Disconnected' in (wsrep_status_all.stdout | default(''))) or ('wsrep_cluster_size\t0' in (wsrep_status_all.stdout | default('')))

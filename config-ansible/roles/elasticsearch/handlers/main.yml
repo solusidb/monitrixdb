@@ -1,0 +1,6 @@
+---
+- name: restart elasticsearch
+  become: yes
+  systemd:
+    name: elasticsearch
+    state: restarted

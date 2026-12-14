@@ -1,0 +1,550 @@
+---
+# Comprehensive resource detection - must run first
+- name: Detect system resources (CPU, Memory, Disk)
+  become: yes
+  shell: |
+    # Get CPU information
+    cpu_cores=$(nproc 2>/dev/null || echo "1")
+    cpu_threads=$(grep -c ^processor /proc/cpuinfo 2>/dev/null || echo "1")
+    
+    # Get memory information
+    total_mem=$(grep MemTotal /proc/meminfo | awk '{print $2 * 1024}' || echo "0")
+    avail_mem=$(grep MemAvailable /proc/meminfo | awk '{print $2 * 1024}' || echo "0")
+    mem_free=$(grep MemFree /proc/meminfo | awk '{print $2 * 1024}' || echo "0")
+    
+    # Get disk information (root filesystem)
+    disk_total=$(df -B1 / | tail -1 | awk '{print $2}' || echo "0")
+    disk_used=$(df -B1 / | tail -1 | awk '{print $3}' || echo "0")
+    disk_avail=$(df -B1 / | tail -1 | awk '{print $4}' || echo "0")
+    
+    # Get current shared memory settings
+    current_shmmax=$(sysctl -n kernel.shmmax 2>/dev/null || echo "0")
+    current_shmall=$(sysctl -n kernel.shmall 2>/dev/null || echo "0")
+    
+    # Detect OS family and version
+    if [ -f /etc/os-release ]; then
+      . /etc/os-release
+      os_family="${ID:-unknown}"
+      os_version="${VERSION_ID:-unknown}"
+    else
+      os_family="unknown"
+      os_version="unknown"
+    fi
+    
+    echo "CPU_CORES=${cpu_cores}"
+    echo "CPU_THREADS=${cpu_threads}"
+    echo "TOTAL_MEM=${total_mem}"
+    echo "AVAIL_MEM=${avail_mem}"
+    echo "MEM_FREE=${mem_free}"
+    echo "DISK_TOTAL=${disk_total}"
+    echo "DISK_USED=${disk_used}"
+    echo "DISK_AVAIL=${disk_avail}"
+    echo "CURRENT_SHMMAX=${current_shmmax}"
+    echo "CURRENT_SHMALL=${current_shmall}"
+    echo "OS_FAMILY=${os_family}"
+    echo "OS_VERSION=${os_version}"
+  register: system_resources
+  changed_when: false
+
+- name: Parse system resources
+  set_fact:
+    cpu_cores: "{{ (system_resources.stdout_lines | select('match', '^CPU_CORES=') | first | default('CPU_CORES=1')) | regex_replace('^CPU_CORES=', '') | int }}"
+    cpu_threads: "{{ (system_resources.stdout_lines | select('match', '^CPU_THREADS=') | first | default('CPU_THREADS=1')) | regex_replace('^CPU_THREADS=', '') | int }}"
+    total_mem_bytes: "{{ (system_resources.stdout_lines | select('match', '^TOTAL_MEM=') | first | default('TOTAL_MEM=0')) | regex_replace('^TOTAL_MEM=', '') | int }}"
+    avail_mem_bytes: "{{ (system_resources.stdout_lines | select('match', '^AVAIL_MEM=') | first | default('AVAIL_MEM=0')) | regex_replace('^AVAIL_MEM=', '') | int }}"
+    mem_free_bytes: "{{ (system_resources.stdout_lines | select('match', '^MEM_FREE=') | first | default('MEM_FREE=0')) | regex_replace('^MEM_FREE=', '') | int }}"
+    disk_total_bytes: "{{ (system_resources.stdout_lines | select('match', '^DISK_TOTAL=') | first | default('DISK_TOTAL=0')) | regex_replace('^DISK_TOTAL=', '') | int }}"
+    disk_used_bytes: "{{ (system_resources.stdout_lines | select('match', '^DISK_USED=') | first | default('DISK_USED=0')) | regex_replace('^DISK_USED=', '') | int }}"
+    disk_avail_bytes: "{{ (system_resources.stdout_lines | select('match', '^DISK_AVAIL=') | first | default('DISK_AVAIL=0')) | regex_replace('^DISK_AVAIL=', '') | int }}"
+    current_shmmax_bytes: "{{ (system_resources.stdout_lines | select('match', '^CURRENT_SHMMAX=') | first | default('CURRENT_SHMMAX=0')) | regex_replace('^CURRENT_SHMMAX=', '') | int }}"
+    current_shmall_bytes: "{{ (system_resources.stdout_lines | select('match', '^CURRENT_SHMALL=') | first | default('CURRENT_SHMALL=0')) | regex_replace('^CURRENT_SHMALL=', '') | int }}"
+    os_family: "{{ (system_resources.stdout_lines | select('match', '^OS_FAMILY=') | first | default('OS_FAMILY=unknown')) | regex_replace('^OS_FAMILY=', '') }}"
+    os_version: "{{ (system_resources.stdout_lines | select('match', '^OS_VERSION=') | first | default('OS_VERSION=unknown')) | regex_replace('^OS_VERSION=', '') }}"
+
+- name: Display detected system resources
+  debug:
+    msg: >-
+      System Resources Detected:
+      - CPU Cores: {{ cpu_cores }}
+      - CPU Threads: {{ cpu_threads }}
+      - Total Memory: {{ (total_mem_bytes | int / (1024**3)) | round(2) }} GB
+      - Available Memory: {{ (avail_mem_bytes | int / (1024**3)) | round(2) }} GB
+      - Free Memory: {{ (mem_free_bytes | int / (1024**3)) | round(2) }} GB
+      - Disk Total: {{ (disk_total_bytes | int / (1024**3)) | round(2) }} GB
+      - Disk Available: {{ (disk_avail_bytes | int / (1024**3)) | round(2) }} GB
+      - OS Family: {{ os_family }}
+      - OS Version: {{ os_version }}
+
+- name: Detect Transparent Huge Pages status
+  become: yes
+  shell: |
+    if [ -f /sys/kernel/mm/transparent_hugepage/enabled ]; then
+      cat /sys/kernel/mm/transparent_hugepage/enabled
+    else
+      echo "unknown"
+    fi
+  args:
+    executable: /bin/bash
+  register: thp_status
+  changed_when: false
+
+- name: Disable Transparent Huge Pages immediately if supported
+  become: yes
+  shell: |
+    if [ -f /sys/kernel/mm/transparent_hugepage/enabled ]; then
+      echo never > /sys/kernel/mm/transparent_hugepage/enabled || true
+    fi
+  args:
+    executable: /bin/bash
+  when: os_disable_thp | default(true)
+
+- name: Persist THP setting across reboots (systemd)
+  become: yes
+  copy:
+    dest: /etc/systemd/system/disable-thp.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Disable Transparent Huge Pages (THP)
+      DefaultDependencies=no
+      After=local-fs.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh -c 'echo never > /sys/kernel/mm/transparent_hugepage/enabled || true'
+      RemainAfterExit=true
+
+      [Install]
+      WantedBy=multi-user.target
+  when: os_disable_thp | default(true)
+
+- name: Enable and start THP disable service
+  become: yes
+  systemd:
+    name: disable-thp.service
+    enabled: true
+    state: started
+  when: os_disable_thp | default(true)
+
+# Open file limits configuration - calculate based on system resources
+- name: Calculate optimal open file limits based on system resources
+  set_fact:
+    # Best practice: min(65536, max_connections * 2 + 1000, total_mem_mb / 4)
+    # For PostgreSQL, typically need: max_connections * 2 + overhead
+    # Default to reasonable value based on memory if not specified
+    calculated_nofile_soft: >-
+      {{
+        (
+          os_postgres_nofile_soft | default(0) | int
+          if (os_postgres_nofile_soft | default(0) | int) > 0
+          else [
+            ((total_mem_bytes | default(0) | int) / (1024**2) / 4) | int,
+            65536,
+            ((cpu_cores | default(1) | int) * 4096) | int
+          ] | min
+        )
+      }}
+    calculated_nofile_hard: >-
+      {{
+        (
+          os_postgres_nofile_hard | default(0) | int
+          if (os_postgres_nofile_hard | default(0) | int) > 0
+          else ((calculated_nofile_soft | default(65536) | int) * 2)
+        )
+      }}
+  when:
+    - os_configure_open_file_limits | default(false)
+    - total_mem_bytes is defined
+    - cpu_cores is defined
+
+- name: Configure open file limits for postgres user
+  become: yes
+  lineinfile:
+    path: /etc/security/limits.d/postgresql.conf
+    line: "{{ item }}"
+    create: yes
+    mode: '0644'
+  loop:
+    - "postgres soft nofile {{ calculated_nofile_soft | default(65536) | int }}"
+    - "postgres hard nofile {{ calculated_nofile_hard | default(65536) | int }}"
+  when: os_configure_open_file_limits | default(false)
+
+# Shared memory configuration with validation
+# Note: Memory information already detected in resource detection step above
+
+- name: Calculate requested shared memory size (25 percent of RAM, never above half of free memory)
+  set_fact:
+    requested_shmmax: >-
+      {{
+        (
+          [
+            (os_kernel_shmmax | default(0) | int),
+            ((total_mem_bytes | default(0) | int * 0.25) | int),
+            ((avail_mem_bytes | default(total_mem_bytes | default(0)) | int * 0.50) | int)
+          ] | min
+        )
+        if (os_kernel_shmmax | default(0) | int) > 0
+        else (
+          [
+            ((total_mem_bytes | default(0) | int * 0.25) | int),
+            ((avail_mem_bytes | default(total_mem_bytes | default(0)) | int * 0.50) | int)
+          ] | min
+        )
+      }}
+  when:
+    - os_configure_shared_memory | default(false)
+    - total_mem_bytes is defined
+
+- name: Calculate safe shared memory size (max 90% of total or available memory)
+  set_fact:
+    safe_shmmax: >-
+      {{
+        [
+          requested_shmmax | default(0) | int,
+          (total_mem_bytes | default(0) | int * 0.9) | int,
+          (avail_mem_bytes | default(0) | int * 0.9) | int
+        ] | min
+      }}
+    safe_shmall: >-
+      {{
+        (
+          ((safe_shmmax | default(0) | int) / 4096) | int
+          if (safe_shmmax | default(0) | int) > 0
+          else (total_mem_bytes | default(0) | int / 4096) | int
+        )
+      }}
+  when:
+    - os_configure_shared_memory | default(false)
+    - requested_shmmax is defined
+    - total_mem_bytes is defined
+    - avail_mem_bytes is defined
+
+- name: Warn if requested shared memory exceeds safe limit
+  debug:
+    msg: >-
+      ⚠️  WARNING: Requested shared memory ({{ (requested_shmmax | default(0) | int / (1024**3)) | round(2) }} GB) 
+      exceeds safe maximum ({{ (safe_shmmax | default(0) | int / (1024**3)) | round(2) }} GB).
+      Will use safe maximum instead.
+      Total memory: {{ (total_mem_bytes | default(0) | int / (1024**3)) | round(2) }} GB,
+      Available memory: {{ (avail_mem_bytes | default(0) | int / (1024**3)) | round(2) }} GB.
+  when:
+    - os_configure_shared_memory | default(false)
+    - requested_shmmax is defined
+    - safe_shmmax is defined
+    - (safe_shmmax | int) < ((requested_shmmax | int * 0.8) | int)
+
+- name: Check PostgreSQL shared memory requirements
+  become: yes
+  shell: |
+    # Try to get PostgreSQL shared_buffers and max_connections if PostgreSQL is running
+    if command -v psql >/dev/null 2>&1; then
+      # Try to connect and get settings (may fail if PostgreSQL is down)
+      psql -U postgres -tAc "SELECT name, setting FROM pg_settings WHERE name IN ('shared_buffers', 'max_connections')" 2>/dev/null || echo "PG_NOT_AVAILABLE"
+    else
+      echo "PG_NOT_AVAILABLE"
+    fi
+  register: pg_settings_check
+  changed_when: false
+  failed_when: false
+  when: os_configure_shared_memory | default(false)
+
+- name: Check if PostgreSQL settings are available
+  set_fact:
+    pg_settings_available: "{{ 'PG_NOT_AVAILABLE' not in (pg_settings_check.stdout | default('')) }}"
+  when:
+    - os_configure_shared_memory | default(false)
+    - pg_settings_check.stdout is defined
+
+- name: Extract PostgreSQL settings
+  set_fact:
+    pg_shared_buffers_str: "{{ pg_settings_check.stdout_lines | select('match', 'shared_buffers') | first | regex_replace('.*\\|', '') | trim | default('256MB') }}"
+    pg_max_connections: "{{ pg_settings_check.stdout_lines | select('match', 'max_connections') | first | regex_replace('.*\\|', '') | trim | default('100') | int }}"
+  when:
+    - os_configure_shared_memory | default(false)
+    - pg_settings_check.stdout is defined
+    - pg_settings_available | default(false)
+
+- name: Calculate PostgreSQL shared memory requirement
+  set_fact:
+    pg_shared_buffers_bytes: >-
+      {{
+        (
+          (pg_shared_buffers_str | int * 8192)
+          if pg_shared_buffers_str is defined and (pg_shared_buffers_str | string | regex_search('^[0-9]+$'))
+          else (
+            (pg_shared_buffers_str | regex_replace('(\\d+)(MB|GB)', '\\1') | int * 1024 * 1024)
+            if pg_shared_buffers_str is defined and 'MB' in (pg_shared_buffers_str | string)
+            else (
+              (pg_shared_buffers_str | regex_replace('(\\d+)(MB|GB)', '\\1') | int * 1024 * 1024 * 1024)
+              if pg_shared_buffers_str is defined and 'GB' in (pg_shared_buffers_str | string)
+              else (256 * 1024 * 1024)
+            )
+          )
+        )
+      }}
+    pg_shared_mem_required: >-
+      {{
+        (pg_shared_buffers_bytes | default(256 * 1024 * 1024) | int) + (pg_max_connections | default(100) | int * 1024 * 1024)
+      }}
+  when:
+    - os_configure_shared_memory | default(false)
+    - pg_settings_check.stdout is defined
+    - pg_settings_available | default(false)
+    - pg_shared_buffers_str is defined
+
+- name: Validate PostgreSQL shared memory requirement (must be <= 90% of safe limit)
+  fail:
+    msg: >-
+      CRITICAL: PostgreSQL shared memory requirement ({{ (pg_shared_mem_required | default(0) | int / (1024**3)) | round(2) }} GB) 
+      exceeds 90% of safe shared memory limit ({{ ((safe_shmmax | default(0) | int * 0.9) / (1024**3)) | round(2) }} GB of {{ (safe_shmmax | default(0) | int / (1024**3)) | round(2) }} GB total).
+      Please reduce PostgreSQL shared_buffers or max_connections, or increase available system memory.
+      Current: {{ (pg_shared_mem_required | default(0) | int / (1024**3)) | round(2) }} GB
+      Maximum allowed (90%): {{ ((safe_shmmax | default(0) | int * 0.9) / (1024**3)) | round(2) }} GB
+  when:
+    - os_configure_shared_memory | default(false)
+    - pg_shared_mem_required is defined
+    - safe_shmmax is defined
+    - (pg_shared_mem_required | int) > ((safe_shmmax | int * 0.9) | int)
+
+- name: Configure shared memory settings (validated)
+  become: yes
+  sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: yes
+    reload: no
+  loop:
+    - { name: 'kernel.shmmax', value: "{{ safe_shmmax | string }}" }
+    - { name: 'kernel.shmall', value: "{{ safe_shmall | string }}" }
+  when:
+    - os_configure_shared_memory | default(false)
+    - safe_shmmax is defined
+    - safe_shmall is defined
+    - (safe_shmmax | int) > 0
+    - (safe_shmall | int) > 0
+  ignore_errors: yes
+
+- name: Display shared memory configuration result
+  debug:
+    msg: >-
+      Shared memory configured:
+      - shmmax: {{ (safe_shmmax | default(0) | int / (1024**3)) | round(2) }} GB (requested: {{ (requested_shmmax | default(0) | int / (1024**3)) | round(2) }} GB)
+      - shmall: {{ safe_shmall | default(0) | int }}
+      - Total system memory: {{ (total_mem_bytes | default(0) | int / (1024**3)) | round(2) }} GB
+      - Available memory: {{ (avail_mem_bytes | default(0) | int / (1024**3)) | round(2) }} GB
+      ⚠️  WARNING: Reboot required for changes to take full effect.
+  when:
+    - os_configure_shared_memory | default(false)
+    - safe_shmmax is defined
+    - requested_shmmax is defined
+    - safe_shmall is defined
+
+# Network buffer configuration - calculate based on system resources and PostgreSQL settings
+- name: Get PostgreSQL max_connections for network buffer calculation
+  become: yes
+  shell: |
+    # Try to get PostgreSQL max_connections if PostgreSQL is running
+    if command -v psql >/dev/null 2>&1; then
+      # Try to connect and get max_connections (may fail if PostgreSQL is down)
+      psql -U postgres -tAc "SELECT setting FROM pg_settings WHERE name = 'max_connections'" 2>/dev/null | tr -d ' ' || echo "100"
+    else
+      echo "100"  # Default fallback
+    fi
+  register: pg_max_conn_for_net
+  changed_when: false
+  failed_when: false
+  when: os_configure_network_buffers | default(false)
+
+- name: Parse PostgreSQL max_connections for network buffers
+  set_fact:
+    pg_max_connections_net: "{{ (pg_max_conn_for_net.stdout | default('100') | trim) | int }}"
+  when:
+    - os_configure_network_buffers | default(false)
+    - pg_max_conn_for_net.stdout is defined
+
+- name: Calculate optimal network buffer sizes based on system resources and PostgreSQL
+  set_fact:
+    # Best practice: somaxconn = min(65535, max(max_connections * 2, memory_based, cpu_based))
+    # For PostgreSQL: typically need max_connections * 2 + overhead
+    _somaxconn_candidates:
+      - "{{ (pg_max_connections_net | default(100) | int * 2) | int }}"
+      - "{{ (total_mem_bytes | default(0) | int / (1024**2) / 16) | int }}"
+      - "{{ (cpu_cores | default(1) | int * 1024) | int }}"
+
+- name: Calculate somaxconn max value
+  set_fact:
+    _somaxconn_max: "{{ (_somaxconn_candidates | map('int') | list | max) | int }}"
+
+- name: Set calculated somaxconn value
+  set_fact:
+    calculated_somaxconn: >-
+      {{
+        (
+          os_net_somaxconn | default(0) | int
+          if (os_net_somaxconn | default(0) | int) > 0
+          else ((_somaxconn_max | int) if (_somaxconn_max | int) <= 65535 else 65535)
+        )
+      }}
+
+- name: Set calculated tcp_max_syn_backlog value
+  set_fact:
+    calculated_tcp_max_syn_backlog: >-
+      {{
+        (
+          os_tcp_max_syn_backlog | default(0) | int
+          if (os_tcp_max_syn_backlog | default(0) | int) > 0
+          else (
+            calculated_somaxconn | default(4096) | int
+          )
+        )
+      }}
+
+- name: Calculate netdev candidates
+  set_fact:
+    _netdev_candidates:
+      - "{{ (cpu_cores | default(1) | int) * 1000 | int }}"
+      - "{{ (total_mem_bytes | default(0) | int / (1024**3) * 1000) | int }}"
+      - "5000"
+
+- name: Calculate netdev max value
+  set_fact:
+    _netdev_max: "{{ (_netdev_candidates | map('int') | list | max) | int }}"
+
+- name: Set calculated netdev max backlog value
+  set_fact:
+    calculated_netdev_max_backlog: >-
+      {{
+        (
+          os_netdev_max_backlog | default(0) | int
+          if (os_netdev_max_backlog | default(0) | int) > 0
+          else ((_netdev_max | int) if (_netdev_max | int) <= 10000 else 10000)
+        )
+      }}
+
+- name: Set calculated ip_local_port_range value
+  set_fact:
+    calculated_ip_local_port_range: >-
+      {{
+        (
+          os_ip_local_port_range | default('')
+          if (os_ip_local_port_range | default('') | string) != ''
+          else (
+            (
+              '32768 60999' if os_family | default('') | lower in ['debian', 'ubuntu', 'rhel', 'centos', 'fedora']
+              else '1024 65535'
+            )
+          )
+        )
+      }}
+  when:
+    - os_configure_network_buffers | default(false)
+    - cpu_cores is defined
+    - total_mem_bytes is defined
+
+- name: Configure network buffer sizes
+  become: yes
+  sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: yes
+    # reload: no — avoid `sysctl -p` (reloads entire /etc/sysctl.conf); that can errno 12 OOM on small RAM hosts
+    reload: no
+  loop:
+    - { name: 'net.core.somaxconn', value: "{{ calculated_somaxconn | string }}" }
+    - { name: 'net.ipv4.tcp_max_syn_backlog', value: "{{ calculated_tcp_max_syn_backlog | string }}" }
+    - { name: 'net.core.netdev_max_backlog', value: "{{ calculated_netdev_max_backlog | string }}" }
+    - { name: 'net.ipv4.ip_local_port_range', value: "{{ calculated_ip_local_port_range }}" }
+  when:
+    - os_configure_network_buffers | default(false)
+    - calculated_somaxconn is defined
+    - calculated_tcp_max_syn_backlog is defined
+    - calculated_netdev_max_backlog is defined
+    - calculated_ip_local_port_range is defined
+  ignore_errors: yes
+
+# VM overcommit configuration - best practice for PostgreSQL
+- name: Calculate VM overcommit setting based on OS best practices
+  set_fact:
+    calculated_vm_overcommit_memory: >-
+      {{
+        (
+          os_vm_overcommit_memory | default('')
+          if (os_vm_overcommit_memory | default('') | string) != ''
+          else (
+            '2'
+          )
+        )
+      }}
+  when: os_configure_vm_overcommit | default(false)
+
+- name: Configure VM overcommit for PostgreSQL
+  become: yes
+  sysctl:
+    name: vm.overcommit_memory
+    value: "{{ calculated_vm_overcommit_memory }}"
+    state: present
+    sysctl_set: yes
+    reload: no
+  when:
+    - os_configure_vm_overcommit | default(false)
+    - calculated_vm_overcommit_memory is defined
+  ignore_errors: yes
+
+# Additional PostgreSQL-friendly kernel parameters - calculated based on system resources
+- name: Calculate VM kernel parameters based on system resources and OS best practices
+  set_fact:
+    calculated_vm_swappiness: >-
+      {{
+        (
+          os_vm_swappiness | default('')
+          if (os_vm_swappiness | default('') | string) != ''
+          else (
+            '1'
+          )
+        )
+      }}
+    calculated_vm_dirty_ratio: >-
+      {{
+        (
+          os_vm_dirty_ratio | default('')
+          if (os_vm_dirty_ratio | default('') | string) != ''
+          else (
+            '10'
+          )
+        )
+      }}
+    calculated_vm_dirty_background_ratio: >-
+      {{
+        (
+          os_vm_dirty_bg_ratio | default('')
+          if (os_vm_dirty_bg_ratio | default('') | string) != ''
+          else (
+            '5'
+          )
+        )
+      }}
+  when: os_configure_kernel_params | default(false)
+
+- name: Configure additional kernel parameters for PostgreSQL
+  become: yes
+  sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: yes
+    reload: no
+  loop:
+    - { name: 'vm.swappiness', value: "{{ calculated_vm_swappiness }}" }
+    - { name: 'vm.dirty_ratio', value: "{{ calculated_vm_dirty_ratio }}" }
+    - { name: 'vm.dirty_background_ratio', value: "{{ calculated_vm_dirty_background_ratio }}" }
+  when:
+    - os_configure_kernel_params | default(false)
+    - calculated_vm_swappiness is defined
+    - calculated_vm_dirty_ratio is defined
+    - calculated_vm_dirty_background_ratio is defined
+  ignore_errors: yes
+
+
+

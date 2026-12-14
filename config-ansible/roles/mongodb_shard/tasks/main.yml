@@ -1,0 +1,246 @@
+---
+# MongoDB sharded cluster — configsvr / shardsvr / mongos on designated hosts.
+# Compact lab layout collocates config+shard on the same 3 nodes; mongos on first host(s).
+
+- name: Display MongoDB shard plan
+  debug:
+    msg: |
+      MongoDB Shard:
+        version={{ mongodb_version }}
+        config={{ mongodb_shard_run_config }} port={{ mongodb_shard_config_port }}
+        shard={{ mongodb_shard_run_shard }} port={{ mongodb_shard_shard_port }}
+        mongos={{ mongodb_shard_run_mongos }} port={{ mongodb_shard_mongos_port }}
+        init_config={{ mongodb_shard_do_init_config }} init_shard={{ mongodb_shard_do_init_shard }} add_shard={{ mongodb_shard_do_add_shard }}
+
+- name: Set MongoDB repo version
+  set_fact:
+    mongodb_repo_version: "{{ mongodb_version if ('.' in (mongodb_version | string)) else ((mongodb_version | string) + '.0') }}"
+
+- name: Detect Debian/Ubuntu
+  stat:
+    path: /etc/debian_version
+  register: _mongodb_debian_check
+
+- name: Set APT flag
+  set_fact:
+    _mongodb_use_apt: "{{ _mongodb_debian_check.stat.exists | default(false) }}"
+
+- name: Install node_exporter
+  include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: false
+    prometheus_exporter_install_redis: false
+  when: prometheus_exporter_install_node | default(true) | bool
+
+- name: Install gnupg/curl
+  become: yes
+  apt:
+    name: [gnupg, curl]
+    state: present
+  when: _mongodb_use_apt | default(false)
+
+- name: Add MongoDB GPG key
+  become: yes
+  ansible.builtin.apt_key:
+    url: "https://www.mongodb.org/static/pgp/server-{{ mongodb_repo_version }}.asc"
+    keyring: "/usr/share/keyrings/mongodb-server-{{ mongodb_repo_version }}.gpg"
+    state: present
+  when: _mongodb_use_apt | default(false)
+
+- name: Write MongoDB jammy repo
+  become: yes
+  copy:
+    dest: /etc/apt/sources.list.d/mongodb-org-{{ mongodb_repo_version }}.list
+    content: |
+      deb [ signed-by=/usr/share/keyrings/mongodb-server-{{ mongodb_repo_version }}.gpg ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/{{ mongodb_repo_version }} multiverse
+    mode: "0644"
+  when: _mongodb_use_apt | default(false)
+
+- name: Install MongoDB packages
+  become: yes
+  apt:
+    name:
+      - mongodb-org
+      - mongodb-org-server
+      - mongodb-org-mongos
+      - mongodb-org-shell
+      - mongodb-org-tools
+    state: present
+    update_cache: yes
+  when: _mongodb_use_apt | default(false)
+
+- name: Stop default mongod unit (we run role-specific units)
+  become: yes
+  systemd:
+    name: mongod
+    state: stopped
+    enabled: no
+  failed_when: false
+
+- name: Ensure mongodb user/dirs
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: mongodb
+    group: mongodb
+    mode: "0755"
+  loop:
+    - "{{ mongodb_data_root }}"
+    - "{{ mongodb_data_root }}/configdb"
+    - "{{ mongodb_data_root }}/shard0"
+    - "{{ mongodb_log_dir }}"
+
+- name: Deploy config server conf + unit
+  become: yes
+  when: mongodb_shard_run_config | default(false) | bool
+  block:
+    - template:
+        src: mongod-config.conf.j2
+        dest: /etc/mongod-config.conf
+        owner: root
+        group: root
+        mode: "0644"
+    - template:
+        src: mongod-config.service.j2
+        dest: /etc/systemd/system/mongod-config.service
+        mode: "0644"
+    - systemd:
+        daemon_reload: yes
+        name: mongod-config
+        state: started
+        enabled: yes
+
+- name: Deploy shard member conf + unit
+  become: yes
+  when: mongodb_shard_run_shard | default(false) | bool
+  block:
+    - template:
+        src: mongod-shard.conf.j2
+        dest: /etc/mongod-shard.conf
+        owner: root
+        group: root
+        mode: "0644"
+    - template:
+        src: mongod-shard.service.j2
+        dest: /etc/systemd/system/mongod-shard.service
+        mode: "0644"
+    - systemd:
+        daemon_reload: yes
+        name: mongod-shard
+        state: started
+        enabled: yes
+
+- name: Wait for local config port
+  wait_for:
+    port: "{{ mongodb_shard_config_port }}"
+    host: 127.0.0.1
+    timeout: 60
+  when: mongodb_shard_run_config | default(false) | bool
+
+- name: Wait for local shard port
+  wait_for:
+    port: "{{ mongodb_shard_shard_port }}"
+    host: 127.0.0.1
+    timeout: 60
+  when: mongodb_shard_run_shard | default(false) | bool
+
+- name: Init config server replica set (CSRS)
+  become: yes
+  when: mongodb_shard_do_init_config | default(false) | bool
+  shell: |
+    set -euo pipefail
+    mongosh --port {{ mongodb_shard_config_port }} --quiet <<'EOF'
+    try { rs.status(); quit(0); } catch (e) {}
+    rs.initiate({
+      _id: "{{ mongodb_shard_config_repl_set }}",
+      configsvr: true,
+      members: [
+    {% for m in mongodb_shard_config_members %}
+        { _id: {{ loop.index0 }}, host: "{{ m }}" }{% if not loop.last %},{% endif %}
+    {% endfor %}
+      ]
+    })
+    EOF
+  args:
+    executable: /bin/bash
+
+- name: Init shard replica set
+  become: yes
+  when: mongodb_shard_do_init_shard | default(false) | bool
+  shell: |
+    set -euo pipefail
+    mongosh --port {{ mongodb_shard_shard_port }} --quiet <<'EOF'
+    try { rs.status(); quit(0); } catch (e) {}
+    rs.initiate({
+      _id: "{{ mongodb_shard_shard_repl_set }}",
+      members: [
+    {% for m in mongodb_shard_shard_members %}
+        { _id: {{ loop.index0 }}, host: "{{ m }}" }{% if not loop.last %},{% endif %}
+    {% endfor %}
+      ]
+    })
+    EOF
+  args:
+    executable: /bin/bash
+
+- name: Deploy mongos conf + unit
+  become: yes
+  when: mongodb_shard_run_mongos | default(false) | bool
+  block:
+    - template:
+        src: mongos.conf.j2
+        dest: /etc/mongos.conf
+        owner: root
+        group: root
+        mode: "0644"
+    - template:
+        src: mongos.service.j2
+        dest: /etc/systemd/system/mongos.service
+        mode: "0644"
+    - systemd:
+        daemon_reload: yes
+        name: mongos
+        state: started
+        enabled: yes
+
+- name: Wait for mongos
+  wait_for:
+    port: "{{ mongodb_shard_mongos_port }}"
+    host: 127.0.0.1
+    timeout: 60
+  when: mongodb_shard_run_mongos | default(false) | bool
+
+- name: Add shard via mongos
+  become: yes
+  when: mongodb_shard_do_add_shard | default(false) | bool
+  shell: |
+    set -euo pipefail
+    sleep 5
+    mongosh --port {{ mongodb_shard_mongos_port }} --quiet <<'EOF'
+    const name = "{{ mongodb_shard_shard_repl_set }}/{{ mongodb_shard_shard_members | join(',') }}";
+    const existing = sh.status();
+    try { sh.addShard(name); } catch (e) { print(e); }
+    sh.status();
+    EOF
+  args:
+    executable: /bin/bash
+
+# Prefer scraping shard data port when present; else mongos; else config
+- name: Install mongodb_exporter (best-effort)
+  include_role:
+    name: mongodb_replicaset
+    tasks_from: mongodb_exporter.yml
+  vars:
+    mongodb_port_effective: >-
+      {{
+        mongodb_shard_shard_port if (mongodb_shard_run_shard | default(false) | bool)
+        else (
+          mongodb_shard_mongos_port if (mongodb_shard_run_mongos | default(false) | bool)
+          else mongodb_shard_config_port
+        )
+      }}
+  when: mongodb_exporter_install | default(true) | bool
+  ignore_errors: yes

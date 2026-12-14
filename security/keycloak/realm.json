@@ -1,0 +1,39 @@
+{
+  "realm": "dbaas",
+  "enabled": true,
+  "clients": [
+    {"clientId": "dbaas-api", "publicClient": false, "redirectUris": ["*"], "serviceAccountsEnabled": true}
+  ],
+  "roles": {"realm": [{"name": "admin"}, {"name": "viewer"}, {"name": "operator"}]}
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

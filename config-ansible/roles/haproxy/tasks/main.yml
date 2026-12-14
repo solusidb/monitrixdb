@@ -1,0 +1,194 @@
+---
+- name: Ensure temporary directories exist and are writable
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "1777"
+    owner: root
+    group: root
+  loop:
+    - /tmp
+    - /var/tmp
+    - /opt/tmp
+  ignore_errors: yes
+
+- name: Update apt cache (avoids 404 when mirror rotates package versions)
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 0
+  when: ansible_os_family == "Debian"
+
+- name: Install HAProxy
+  become: yes
+  apt:
+    name: haproxy
+    state: present
+    update_cache: no
+  when: ansible_os_family == "Debian"
+
+- name: Install HAProxy (non-Debian)
+  become: yes
+  package:
+    name: haproxy
+    state: present
+  when: ansible_os_family != "Debian"
+
+- name: Check if HAProxy config exists
+  become: yes
+  stat:
+    path: /etc/haproxy/haproxy.cfg
+  register: haproxy_config_file
+
+- name: Backup default HAProxy config
+  become: yes
+  command: cp /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.backup
+  when: haproxy_config_file.stat.exists
+
+- name: Configure HAProxy
+  become: yes
+  template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    mode: '0644'
+
+- name: Verify HAProxy configuration before restart
+  become: yes
+  command: haproxy -c -f /etc/haproxy/haproxy.cfg
+  register: haproxy_check
+  failed_when: haproxy_check.rc != 0
+  changed_when: false
+  no_log: false
+
+- name: Check if HAProxy service is running
+  become: yes
+  systemd:
+    name: haproxy
+  register: haproxy_service_status
+
+- name: Stop HAProxy service if running
+  become: yes
+  systemd:
+    name: haproxy
+    state: stopped
+  when: haproxy_service_status.status.ActiveState == 'active'
+  ignore_errors: yes
+
+- name: Get HAProxy port from variable or config
+  set_fact:
+    haproxy_listen_port: "{{ haproxy_port | default(5432) }}"
+
+- name: Check if HAProxy listen port is already in use
+  become: yes
+  command: ss -tlnp | grep -E ':{{ haproxy_listen_port }} ' || true
+  register: haproxy_port_check
+  changed_when: false
+  failed_when: false
+
+- name: Check if port 8404 is already in use
+  become: yes
+  command: ss -tlnp | grep ':8404 ' || true
+  register: port_8404_check
+  changed_when: false
+  failed_when: false
+
+- name: Set port check result for condition
+  set_fact:
+    port_check_output: "{{ haproxy_port_check.stdout | default('') }}"
+
+- name: Check if port conflict exists (not haproxy/postgres/mysql)
+  set_fact:
+    port_has_conflict: "{{ (port_check_output != '') and ('haproxy' not in port_check_output) and ('postgres' not in port_check_output) and ('postgresql' not in port_check_output) and ('mysqld' not in port_check_output) and ('mariadbd' not in port_check_output) }}"
+
+- name: Fail if HAProxy port is in use by another service
+  fail:
+    msg: |
+      Port {{ haproxy_listen_port }} is already in use by another service.
+      Port check result: {{ port_check_output }}
+      Please use a different port or stop the conflicting service.
+      Suggested: Use port 5433 if installing HAProxy on the same node as PostgreSQL.
+  when: port_has_conflict | bool
+
+- name: Enable and start HAProxy
+  become: yes
+  systemd:
+    name: haproxy
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  when: haproxy_check.rc == 0
+  register: haproxy_start_result
+  failed_when: false
+
+- name: Get HAProxy service status on failure
+  become: yes
+  command: systemctl status haproxy.service --no-pager -l
+  register: haproxy_status_output
+  when: haproxy_start_result.failed | default(false)
+  changed_when: false
+  failed_when: false
+
+- name: Get HAProxy journal logs on failure
+  become: yes
+  command: journalctl -u haproxy.service -n 50 --no-pager
+  register: haproxy_journal_logs
+  when: haproxy_start_result.failed | default(false)
+  changed_when: false
+  failed_when: false
+
+- name: Fail with detailed error message
+  fail:
+    msg: |
+      HAProxy service failed to start.
+      
+      Service Status:
+      {{ haproxy_status_output.stdout | default('N/A') | indent(2) }}
+      
+      Journal Logs (last 50 lines):
+      {{ haproxy_journal_logs.stdout | default('N/A') | indent(2) }}
+      
+      Port Checks:
+      - HAProxy listen port ({{ haproxy_listen_port }}): {{ haproxy_port_check.stdout | default('Not in use') }}
+      - Stats port (8404): {{ port_8404_check.stdout | default('Not in use') }}
+      
+      Troubleshooting:
+      1. Check if port {{ haproxy_listen_port }} is already in use: ss -tlnp | grep :{{ haproxy_listen_port }}
+      2. Check HAProxy logs: journalctl -u haproxy.service -n 50
+      3. Verify config: haproxy -c -f /etc/haproxy/haproxy.cfg
+      4. If installing on same node as PostgreSQL, use port 5433 instead of 5432
+  when: haproxy_start_result.failed | default(false)
+
+- name: Include prometheus_exporters role for node_exporter and haproxy_exporter
+  ansible.builtin.include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: false
+    prometheus_exporter_install_haproxy: true
+    node_exporter_systemd_unit_include: "^(haproxy|node_exporter|prometheus-node-exporter|haproxy_exporter)\\.service$"
+    haproxy_exporter_scrape_uri: "http://localhost:8404/stats;csv"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,15 @@
+---
+# ClickHouse server - defaults
+# Used for single-node or first node of a cluster.
+
+clickhouse_http_port: 8123
+clickhouse_tcp_port: 9000
+clickhouse_data_dir: "/var/lib/clickhouse"
+clickhouse_log_dir: "/var/log/clickhouse"
+clickhouse_user: "clickhouse"
+clickhouse_group: "clickhouse"
+# Repo: stable or lts (version pinning via package version if needed)
+clickhouse_repo_channel: "stable"
+clickhouse_listen_host: "0.0.0.0"
+# 0 means calculate max_server_memory_usage from free RAM on the node.
+clickhouse_max_server_memory_bytes: 0

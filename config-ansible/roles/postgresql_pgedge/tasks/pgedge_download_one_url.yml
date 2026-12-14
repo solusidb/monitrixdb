@@ -1,0 +1,18 @@
+---
+# Single-URL attempt for robust/smart strategies. Call with loop and loop_var.
+# Expects: pgedge_current_url (or item). Sets pgedge_install_succeeded when successful.
+
+- name: Try to download pgedge installer from {{ pgedge_current_url | default(item) | regex_replace('^https?://', '') | truncate(50) }}
+  get_url:
+    url: "{{ pgedge_current_url | default(item) }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+    timeout: 120
+  become: yes
+  register: pgedge_one_result
+  failed_when: false
+
+- name: Mark download succeeded (stop trying further URLs)
+  set_fact:
+    pgedge_install_succeeded: true
+  when: pgedge_one_result is succeeded

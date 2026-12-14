@@ -1,0 +1,55 @@
+---
+- name: Warn about host reboot
+  debug:
+    msg: |
+      ⚠️  WARNING: This will reboot the host {{ inventory_hostname }}
+      The system will be unavailable during reboot.
+      Reboot timeout: {{ reboot_timeout | default(600) }} seconds
+
+- name: Reboot the host
+  become: yes
+  ansible.builtin.reboot:
+    reboot_timeout: "{{ reboot_timeout | default(600) }}"
+    pre_reboot_delay: 10
+    post_reboot_delay: 30
+    test_command: uptime
+  register: reboot_result
+
+- name: Wait for system to be back online
+  wait_for_connection:
+    delay: 30
+    timeout: "{{ reboot_timeout | default(600) }}"
+
+- name: Wait for PostgreSQL to be ready (if enabled)
+  when: 
+    - wait_for_postgres_after_reboot | default(true) | bool
+    - postgresql_port is defined
+  become: yes
+  shell: |
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version | default('14') }}/bin"
+    PG_PORT={{ postgresql_port | default(5432) }}
+    SOCKET_DIR="/var/run/postgresql"
+    
+    # Wait for PostgreSQL to be ready (max 5 minutes)
+    for i in $(seq 1 60); do
+      if sudo -u postgres $PG_BIN/pg_isready -h "$SOCKET_DIR" -p $PG_PORT -U postgres >/dev/null 2>&1 || \
+         sudo -u postgres $PG_BIN/pg_isready -h localhost -p $PG_PORT -U postgres >/dev/null 2>&1; then
+        echo "PostgreSQL is ready"
+        exit 0
+      fi
+      echo "Waiting for PostgreSQL to be ready... ($i/60)"
+      sleep 5
+    done
+    echo "PostgreSQL did not become ready within timeout"
+    exit 1
+  register: pg_ready_check
+  failed_when: pg_ready_check.rc != 0
+
+- name: Display reboot summary
+  debug:
+    msg: >-
+      Host reboot completed successfully.
+      {% if wait_for_postgres_after_reboot | default(true) | bool %}
+      PostgreSQL is ready and responding.
+      {% endif %}
+

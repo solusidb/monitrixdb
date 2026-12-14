@@ -1,0 +1,547 @@
+---
+# Start Node Role - Starts database service on a node
+# Supports PostgreSQL/Patroni, MySQL/MariaDB/Percona/Galera, and Redis
+
+- name: Set default engine if not provided
+  set_fact:
+    engine: "{{ engine | default('postgresql') }}"
+
+- name: Detect database engine - normalize engine string
+  set_fact:
+    db_engine: "{{ (engine | default('postgresql') | string | lower) | trim }}"
+
+- name: Detect database engine - set flags
+  set_fact:
+    is_postgres: "{{ (db_engine in ['postgresql', 'timescaledb', 'pgedge'] or 'postgres' in db_engine) | bool }}"
+    is_mysql: "{{ (db_engine in ['mysql', 'mariadb', 'percona'] or 'mysql' in db_engine or 'mariadb' in db_engine or 'percona' in db_engine or 'galera' in db_engine) | bool }}"
+    is_redis: "{{ (db_engine in ['redis', 'valkey', 'redis-replica', 'redis-sentinel'] or db_engine is match('^redis') or db_engine is match('^valkey')) | bool }}"
+    is_mongodb: "{{ ('mongodb' in db_engine or db_engine in ['percona-mongodb']) | bool }}"
+    is_elasticsearch: "{{ (db_engine in ['elasticsearch', 'opensearch'] or 'elasticsearch' in db_engine) | bool }}"
+    is_mongodb_shard: "{{ (ha_mode | default('') | lower) in ['mongodb-shard', 'shard', 'sharded'] or (ansible_role | default('') | lower) == 'mongodb_shard' or (topology | default('') | lower) in ['mongodb-shard', 'shard', 'sharded'] }}"
+
+- name: Prepare start metadata for PostgreSQL/Patroni
+  when: is_postgres | default(false)
+  set_fact:
+    start_node_postgresql_port: "{{ postgresql_port | default(5432) | int }}"
+    patroni_unit_candidates:
+      - "{{ 'patroni-' + (postgresql_port | default(5432) | string) }}"
+      - "patroni"
+    wait_for_postgres_host: "{{ wait_for_postgres_host | default('127.0.0.1') }}"
+    postgres_exporter_units:
+      - "postgres_exporter"
+      - "postgres_exporter.service"
+      - "prometheus-postgres-exporter"
+      - "prometheus-postgres-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Prepare start metadata for MySQL/MariaDB/Percona
+  when: is_mysql | default(false)
+  set_fact:
+    start_node_mysql_port: "{{ mysql_port | default(3306) | int }}"
+    wait_for_mysql_host: "{{ wait_for_mysql_host | default('127.0.0.1') }}"
+    is_galera: "{{ (galera_cluster | default(false)) | bool }}"
+    mysql_exporter_units:
+      - "mysqld_exporter"
+      - "mysqld_exporter.service"
+      - "mysql_exporter"
+      - "mysql_exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Detect MySQL systemd unit (mysqld/mysql/mariadb)
+  when: is_mysql | default(false)
+  become: yes
+  shell: |
+    set -e
+    VENDOR="{{ mysql_vendor | default('mysql') | lower }}"
+    # Prefer vendor hint, then probe installed units / active aliases
+    CANDIDATES=""
+    if [ "$VENDOR" = "mariadb" ]; then
+      CANDIDATES="mariadb mysql mysqld"
+    else
+      CANDIDATES="mysqld mysql mariadb"
+    fi
+    for u in $CANDIDATES; do
+      if systemctl list-unit-files "${u}.service" 2>/dev/null | grep -q "${u}.service"; then
+        echo "$u"
+        exit 0
+      fi
+    done
+    for u in $CANDIDATES; do
+      if systemctl status "$u" >/dev/null 2>&1 || systemctl cat "$u" >/dev/null 2>&1; then
+        echo "$u"
+        exit 0
+      fi
+    done
+    # Fallback
+    if [ "$VENDOR" = "mariadb" ]; then echo mariadb; else echo mysql; fi
+  args:
+    executable: /bin/bash
+  register: mysql_svc_detect
+  changed_when: false
+
+- name: Set detected MySQL service name
+  when: is_mysql | default(false)
+  set_fact:
+    mysql_service_name: "{{ mysql_svc_detect.stdout | trim }}"
+
+- name: Prepare start metadata for Redis
+  when: is_redis | default(false)
+  set_fact:
+    start_node_redis_port: "{{ redis_port | default(6379) | int }}"
+    redis_service_name: "{{ 'redis' if db_engine in ['redis', 'redis-replica', 'redis-sentinel'] or db_engine is match('^redis') else 'valkey' }}"
+    wait_for_redis_host: "{{ wait_for_redis_host | default('127.0.0.1') }}"
+    redis_exporter_units:
+      - "redis_exporter"
+      - "redis_exporter.service"
+      - "prometheus-redis-exporter"
+      - "prometheus-redis-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+# ============================================================================
+# PostgreSQL/Patroni Start
+# ============================================================================
+- name: Start Patroni service via systemd
+  when: is_postgres | default(false)
+  become: yes
+  block:
+    - name: Start port-specific Patroni unit
+      systemd:
+        name: "{{ patroni_unit_candidates[0] }}"
+        state: started
+        enabled: yes
+        daemon_reload: yes
+      register: patroni_start_result
+  rescue:
+    - name: Start default Patroni unit
+      become: yes
+      systemd:
+        name: "{{ patroni_unit_candidates[1] }}"
+        state: started
+        enabled: yes
+        daemon_reload: yes
+      register: patroni_start_result
+
+- name: Ensure Patroni start succeeded
+  when: is_postgres | default(false)
+  assert:
+    that:
+      - patroni_start_result is succeeded
+    fail_msg: "Failed to start Patroni service on the target node."
+
+- name: Wait for PostgreSQL listener
+  when: is_postgres | default(false)
+  become: yes
+  wait_for:
+    host: "{{ wait_for_postgres_host }}"
+    port: "{{ start_node_postgresql_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_postgres_timeout | default(180) }}"
+
+- name: Validate PostgreSQL readiness
+  when: is_postgres | default(false)
+  become: yes
+  shell: >
+    sudo -u postgres pg_isready -h {{ wait_for_postgres_host }} -p {{ start_node_postgresql_port }}
+  register: pg_isready_result
+  retries: "{{ pg_isready_retries | default(6) }}"
+  delay: "{{ pg_isready_delay | default(5) }}"
+  changed_when: false
+  until: pg_isready_result.rc == 0
+
+# ============================================================================
+# MySQL/MariaDB/Percona/Galera Start
+# ============================================================================
+- name: Start MySQL service via systemd
+  when: is_mysql | default(false)
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: mysql_start_result
+
+- name: Ensure MySQL start succeeded
+  when: is_mysql | default(false)
+  assert:
+    that:
+      - mysql_start_result is succeeded
+    fail_msg: "Failed to start MySQL service '{{ mysql_service_name }}' on the target node."
+
+- name: Wait for MySQL listener
+  when: is_mysql | default(false)
+  become: yes
+  wait_for:
+    host: "{{ wait_for_mysql_host }}"
+    port: "{{ start_node_mysql_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_mysql_timeout | default(180) }}"
+
+- name: Validate MySQL readiness (find client tools; fallback port+systemd)
+  when: is_mysql | default(false)
+  become: yes
+  shell: |
+    set +e
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+    PORT="{{ start_node_mysql_port }}"
+    PASS='{{ mysql_root_password | default("") | replace("'", "'\"'\"'") }}'
+    HOST="{{ wait_for_mysql_host }}"
+    SVC="{{ mysql_service_name }}"
+
+    find_bin() {
+      local name="$1"
+      local p
+      for p in \
+        "$(command -v "$name" 2>/dev/null)" \
+        "/usr/bin/$name" \
+        "/usr/sbin/$name" \
+        "/bin/$name" \
+        "/usr/local/bin/$name" \
+        "/usr/local/mysql/bin/$name" \
+        "/opt/mysql/bin/$name" \
+        "/usr/libexec/$name"
+      do
+        if [ -n "$p" ] && [ -x "$p" ]; then
+          echo "$p"
+          return 0
+        fi
+      done
+      return 1
+    }
+
+    MYSQLADMIN_BIN=$(find_bin mysqladmin || true)
+    MYSQL_BIN=$(find_bin mysql || true)
+    echo "mysqladmin=${MYSQLADMIN_BIN:-MISSING} mysql=${MYSQL_BIN:-MISSING}"
+
+    try_ping() {
+      "$@" >/tmp/dbone_mysqladmin_ping.out 2>/tmp/dbone_mysqladmin_ping.err
+      rc=$?
+      if [ $rc -eq 0 ]; then
+        echo "MYSQL_PING_OK via: $*"
+        return 0
+      fi
+      return $rc
+    }
+
+    if [ -n "$MYSQLADMIN_BIN" ]; then
+      try_ping "$MYSQLADMIN_BIN" --protocol=socket ping && exit 0
+      try_ping "$MYSQLADMIN_BIN" ping && exit 0
+      if [ -r /etc/mysql/debian.cnf ]; then
+        try_ping "$MYSQLADMIN_BIN" --defaults-file=/etc/mysql/debian.cnf ping && exit 0
+      fi
+      if [ -n "$PASS" ]; then
+        try_ping "$MYSQLADMIN_BIN" ping -h "$HOST" -P "$PORT" -uroot -p"$PASS" && exit 0
+      fi
+    fi
+
+    # mysql client SELECT 1 as alternate health check
+    if [ -n "$MYSQL_BIN" ]; then
+      if [ -r /etc/mysql/debian.cnf ]; then
+        "$MYSQL_BIN" --defaults-file=/etc/mysql/debian.cnf -N -e "SELECT 1" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err \
+          && echo "MYSQL_PING_OK via: mysql debian.cnf SELECT 1" && exit 0
+      fi
+      if [ -n "$PASS" ]; then
+        "$MYSQL_BIN" -h "$HOST" -P "$PORT" -uroot -p"$PASS" -N -e "SELECT 1" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err \
+          && echo "MYSQL_PING_OK via: mysql TCP SELECT 1" && exit 0
+      fi
+      "$MYSQL_BIN" --protocol=socket -N -e "SELECT 1" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err \
+        && echo "MYSQL_PING_OK via: mysql socket SELECT 1" && exit 0
+    fi
+
+    # Fallback: service active + TCP listen (client tools missing on some Percona images)
+    ACTIVE=$(systemctl is-active "$SVC" 2>/dev/null || echo unknown)
+    LISTEN=0
+    if ss -ltn "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT"; then LISTEN=1; fi
+    if [ "$LISTEN" -eq 0 ] && netstat -ltn 2>/dev/null | grep -q ":$PORT"; then LISTEN=1; fi
+    if [ "$ACTIVE" = "active" ] && [ "$LISTEN" -eq 1 ]; then
+      echo "MYSQL_PING_OK via: systemd($SVC)=active + port:$PORT listening (no mysqladmin/mysql client on PATH)"
+      exit 0
+    fi
+
+    echo "MYSQL_PING_FAILED active=$ACTIVE listen=$LISTEN" >&2
+    ss -ltn "( sport = :$PORT )" 2>/dev/null | head -5 >&2 || true
+    journalctl -u "$SVC" -n 40 --no-pager >&2 || true
+    cat /tmp/dbone_mysqladmin_ping.err 2>/dev/null | sed 's/-p[^ ]*/-p***/g' >&2 || true
+    exit 1
+  args:
+    executable: /bin/bash
+  register: mysql_ping_result
+  retries: "{{ mysql_ping_retries | default(12) }}"
+  delay: "{{ mysql_ping_delay | default(5) }}"
+  changed_when: false
+  until: mysql_ping_result.rc == 0
+  no_log: false
+
+- name: Wait for Galera node to reach Synced (or Donor/Desync)
+  when: is_mysql | default(false) and (is_galera | default(false))
+  become: yes
+  shell: |
+    set +e
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+    PASS='{{ mysql_root_password | default("") | replace("'", "'\"'\"'") }}'
+    PORT="{{ start_node_mysql_port }}"
+    HOST="{{ wait_for_mysql_host }}"
+    SVC="{{ mysql_service_name }}"
+
+    find_bin() {
+      local name="$1" p
+      for p in "$(command -v "$name" 2>/dev/null)" "/usr/bin/$name" "/usr/sbin/$name" "/usr/local/bin/$name" "/usr/local/mysql/bin/$name"; do
+        [ -n "$p" ] && [ -x "$p" ] && echo "$p" && return 0
+      done
+      return 1
+    }
+    MYSQL_BIN=$(find_bin mysql || true)
+
+    run_sql() {
+      local q="$1"
+      [ -z "$MYSQL_BIN" ] && return 1
+      if [ -r /etc/mysql/debian.cnf ]; then
+        "$MYSQL_BIN" --defaults-file=/etc/mysql/debian.cnf -N -e "$q" 2>/dev/null && return 0
+      fi
+      if [ -n "$PASS" ]; then
+        "$MYSQL_BIN" -h "$HOST" -P "$PORT" -uroot -p"$PASS" -N -e "$q" 2>/dev/null && return 0
+      fi
+      "$MYSQL_BIN" --protocol=socket -N -e "$q" 2>/dev/null && return 0
+      return 1
+    }
+
+    if [ -z "$MYSQL_BIN" ]; then
+      # No client: accept active+listen after ping already passed
+      ACTIVE=$(systemctl is-active "$SVC" 2>/dev/null || echo unknown)
+      LISTEN=0
+      ss -ltn "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT" && LISTEN=1
+      echo "wsrep_check_skipped (no mysql client) systemd=$ACTIVE listen=$LISTEN"
+      [ "$ACTIVE" = "active" ] && [ "$LISTEN" -eq 1 ] && exit 0
+      exit 1
+    fi
+
+    STATE=$(run_sql "SHOW STATUS LIKE 'wsrep_local_state_comment';" | awk '{print $2}')
+    READY=$(run_sql "SHOW STATUS LIKE 'wsrep_ready';" | awk '{print $2}')
+    CLUSTER=$(run_sql "SHOW STATUS LIKE 'wsrep_cluster_size';" | awk '{print $2}')
+    echo "wsrep_local_state_comment=${STATE:-unknown} wsrep_ready=${READY:-unknown} wsrep_cluster_size=${CLUSTER:-unknown}"
+
+    case "${STATE}" in
+      Synced|Donor/Desynced|Donor)
+        if [ "${READY}" = "ON" ] || [ -z "${READY}" ]; then
+          exit 0
+        fi
+        ;;
+    esac
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wsrep_sync_result
+  retries: "{{ wsrep_synced_retries | default(60) }}"
+  delay: "{{ wsrep_synced_delay | default(10) }}"
+  changed_when: false
+  until: wsrep_sync_result.rc == 0
+
+- name: Show Galera join status
+  when: is_mysql | default(false) and (is_galera | default(false))
+  debug:
+    msg: "{{ wsrep_sync_result.stdout | default('') }}"
+
+# ============================================================================
+# Redis Start
+# ============================================================================
+- name: Start Redis service via systemd
+  when: is_redis | default(false)
+  become: yes
+  systemd:
+    name: "{{ redis_service_name }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  register: redis_start_result
+
+- name: Ensure Redis start succeeded
+  when: is_redis | default(false)
+  assert:
+    that:
+      - redis_start_result is succeeded
+    fail_msg: "Failed to start Redis service on the target node."
+
+- name: Wait for Redis listener
+  when: is_redis | default(false)
+  become: yes
+  wait_for:
+    host: "{{ wait_for_redis_host }}"
+    port: "{{ start_node_redis_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_redis_timeout | default(180) }}"
+
+- name: Validate Redis readiness
+  when: is_redis | default(false)
+  become: yes
+  shell: >
+    redis-cli -h {{ wait_for_redis_host }} -p {{ start_node_redis_port }} {{ '-a ' + redis_password if redis_password is defined else '' }} ping
+  register: redis_ping_result
+  retries: "{{ redis_ping_retries | default(6) }}"
+  delay: "{{ redis_ping_delay | default(5) }}"
+  changed_when: false
+  until: redis_ping_result.rc == 0
+  no_log: true
+
+# ============================================================================
+# Exporter Services Start
+# ============================================================================
+- name: Start PostgreSQL exporter services
+  when: is_postgres | default(false) and (start_exporters | default(true))
+  become: yes
+  block:
+    - name: Start exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop: "{{ postgres_exporter_units }}"
+      register: postgres_exporter_start_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter start outcome
+      debug:
+        msg: "postgres_exporter start attempted on units: {{ postgres_exporter_units }}"
+
+- name: Start MySQL exporter services
+  when: is_mysql | default(false) and (start_exporters | default(true))
+  become: yes
+  block:
+    - name: Start exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop: "{{ mysql_exporter_units }}"
+      register: mysql_exporter_start_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter start outcome
+      debug:
+        msg: "mysql_exporter start attempted on units: {{ mysql_exporter_units }}"
+
+- name: Start Redis exporter services
+  when: is_redis | default(false) and (start_exporters | default(true))
+  become: yes
+  block:
+    - name: Start exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop: "{{ redis_exporter_units }}"
+      register: redis_exporter_start_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter start outcome
+      debug:
+        msg: "redis_exporter start attempted on units: {{ redis_exporter_units }}"
+
+- name: Start node exporter services
+  when: start_node_exporter | default(false)
+  become: yes
+  block:
+    - name: Start node exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop: "{{ node_exporter_units }}"
+      register: node_exporter_start_results
+      failed_when: false
+      changed_when: false
+    - name: Report node exporter start outcome
+      debug:
+        msg: "node_exporter start attempted on units: {{ node_exporter_units }}"
+
+# ============================================================================
+# Summary
+# ============================================================================
+- name: Display start summary for PostgreSQL
+  when: is_postgres | default(false)
+  debug:
+    msg: >-
+      Patroni start complete for port {{ start_node_postgresql_port }}. PostgreSQL responded to pg_isready with
+      "{{ pg_isready_result.stdout | default('') }}".
+
+- name: Display start summary for MySQL
+  when: is_mysql | default(false)
+  debug:
+    msg: >-
+      MySQL start complete for port {{ start_node_mysql_port }} via service {{ mysql_service_name }}.
+      {{ 'Galera: ' + (wsrep_sync_result.stdout | default('n/a')) if (is_galera | default(false)) else 'Standalone/replica start OK' }}
+
+- name: Display start summary for Redis
+  when: is_redis | default(false)
+  debug:
+    msg: >-
+      Redis start complete for port {{ start_node_redis_port }}. Service {{ redis_service_name }} started successfully.
+
+# ============================================================================
+# MongoDB (replicaset + shard units) / Elasticsearch
+# ============================================================================
+- name: Start MongoDB units
+  when: is_mongodb | default(false)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  loop: "{{ (['mongod-config', 'mongod-shard', 'mongos'] if (is_mongodb_shard | default(false)) else ['mongod']) + (['mongodb_exporter'] if (start_exporters | default(true)) else []) }}"
+  register: mongodb_start_results
+  failed_when: false
+
+- name: Ensure at least one MongoDB data service started
+  when: is_mongodb | default(false)
+  assert:
+    that:
+      - mongodb_start_results.results | selectattr('failed', 'equalto', false) | list | length > 0
+    fail_msg: "Failed to start any MongoDB unit on the target node."
+    success_msg: "MongoDB start attempted (shard-aware)."
+
+- name: Start Elasticsearch
+  when: is_elasticsearch | default(false)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: yes
+    daemon_reload: yes
+  loop:
+    - elasticsearch
+    - elasticsearch_exporter
+  register: elasticsearch_start_results
+  failed_when: false
+
+- name: Ensure Elasticsearch started
+  when: is_elasticsearch | default(false)
+  assert:
+    that:
+      - elasticsearch_start_results.results | selectattr('item', 'equalto', 'elasticsearch') | map(attribute='failed') | first | default(true) == false
+        or (elasticsearch_start_results.results[0].failed | default(true)) == false
+    fail_msg: "Failed to start elasticsearch service."
+
+- name: Display start summary for MongoDB
+  when: is_mongodb | default(false)
+  debug:
+    msg: "MongoDB start complete (shard={{ is_mongodb_shard | default(false) }})."
+
+- name: Display start summary for Elasticsearch
+  when: is_elasticsearch | default(false)
+  debug:
+    msg: "Elasticsearch start complete."

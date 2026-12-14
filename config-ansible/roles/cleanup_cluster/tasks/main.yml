@@ -1,0 +1,1885 @@
+---
+# Cleanup Cluster Role
+# This role stops services, removes data, and cleans up configuration files
+
+- name: Gather cluster information
+  set_fact:
+    postgresql_version: "{{ postgresql_version | default('14') }}"
+    postgresql_port: "{{ postgresql_port | default(5432) }}"
+    data_directory: "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    patroni_config_path: >-
+      {{ patroni_config_path
+         | default('/etc/patroni/patroni.yml' if (postgresql_port | default(5432) | int) == 5432
+                   else '/etc/patroni/patroni-' + (postgresql_port | default(5432) | string) + '.yml') }}
+    patroni_service_name: >-
+      {{ 'patroni' if (postgresql_port | default(5432) | int) == 5432
+         else 'patroni-' + (postgresql_port | default(5432) | string) }}
+
+- name: Determine current node role
+  set_fact:
+    current_node_role: >-
+      {%- if node_role_map is defined and node_role_map is mapping -%}
+        {%- set host_ip = inventory_hostname | default(ansible_host | default(ansible_default_ipv4.address | default(''))) -%}
+        {%- set hostname = inventory_hostname_short | default(inventory_hostname | default('')) -%}
+        {%- if host_ip in node_role_map -%}
+          {{ node_role_map[host_ip] }}
+        {%- elif inventory_hostname in node_role_map -%}
+          {{ node_role_map[inventory_hostname] }}
+        {%- elif hostname in node_role_map -%}
+          {{ node_role_map[hostname] }}
+        {%- else -%}
+          unknown
+        {%- endif -%}
+      {%- else -%}
+        unknown
+      {%- endif -%}
+
+- name: Display cleanup information
+  debug:
+    msg:
+      - "Starting cluster cleanup for {{ cluster_name | default('unknown') }}"
+      - "Engine: {{ engine | default('unknown') }}"
+      - "Current node role: {{ current_node_role }}"
+      - "PostgreSQL version: {{ postgresql_version | default('N/A') }}"
+      - "PostgreSQL port: {{ postgresql_port | default('N/A') }}"
+      - "Data directory: {{ data_directory | default('N/A') }}"
+      - "HA mode: {{ ha_mode | default('unknown') }}"
+      - "Standalone PostgreSQL: {{ is_postgresql_standalone | default(false) }}"
+      - "Cleanup etcd: {{ cleanup_etcd | default(true) }}"
+      - "Patroni service: {{ patroni_service_name | default('N/A') }}"
+      - "Is MySQL engine: {{ is_mysql_engine | default(false) }}"
+      - "Is Redis engine: {{ is_redis_engine | default(false) }}"
+      - "Is MongoDB engine: {{ is_mongodb_engine | default(false) }}"
+      - "Is ClickHouse engine: {{ is_clickhouse_engine | default(false) }}"
+      - "Is Elasticsearch engine: {{ is_elasticsearch_engine | default(false) }}"
+      - "Is Orchestrator/ProxySQL: {{ is_mysql_orchestrator_proxysql | default(false) }}"
+
+
+- name: Detect if engine is MongoDB
+  set_fact:
+    is_mongodb_engine: "{{ 'mongodb' in (engine | default('') | lower) }}"
+
+- name: Detect if engine is ClickHouse
+  set_fact:
+    is_clickhouse_engine: "{{ 'clickhouse' in (engine | default('') | lower) }}"
+
+- name: Detect if engine is Elasticsearch
+  set_fact:
+    is_elasticsearch_engine: "{{ (engine | default('') | lower) in ['elasticsearch', 'opensearch'] or 'elasticsearch' in (engine | default('') | lower) }}"
+
+- name: Detect Orchestrator/ProxySQL topology (MySQL family)
+  set_fact:
+    is_mysql_orchestrator_proxysql: >-
+      {{
+        (ha_mode | default('') | lower) in ['orchestrator-proxysql', 'orchestrator', 'proxysql']
+        or (topology | default('') | lower) in ['orchestrator-proxysql', 'orchestrator', 'proxysql', 'mysql-orchestrator']
+        or (ansible_role | default('') | lower) == 'mysql_orchestrator_proxysql'
+      }}
+
+- name: Detect if engine is Redis
+  set_fact:
+    is_redis_engine: "{{ 'redis' in (engine | default('') | lower) }}"
+
+- name: Detect if engine is MySQL
+  set_fact:
+    is_mysql_engine: "{{ engine | default('') | lower in ['mysql', 'mariadb', 'percona'] }}"
+    mysql_vendor: "{{ 'mariadb' if 'mariadb' in (engine | default('') | lower) else ('percona' if 'percona' in (engine | default('') | lower) else 'mysql') }}"
+
+- name: Detect if engine is pgedge (PostgreSQL master-master)
+  set_fact:
+    is_pgedge_engine: "{{ ('pgedge' in (engine | default('') | lower)) or ((topology | default('') | lower) in ['pgedge', 'master-master', 'multi-master']) }}"
+
+- name: Detect OS family (use facts if available, otherwise detect via file check)
+  set_fact:
+    detected_os_family: "{{ ansible_os_family | lower if ansible_os_family is defined else 'unknown' }}"
+    detected_system: "{{ ansible_system if ansible_system is defined else 'Linux' }}"
+
+- name: Check for Debian/Ubuntu (lightweight file check)
+  stat:
+    path: /etc/debian_version
+  register: debian_file
+  when: detected_os_family | default('unknown') == 'unknown'
+  changed_when: false
+
+- name: Check for RedHat/CentOS (lightweight file check)
+  stat:
+    path: /etc/redhat-release
+  register: redhat_file
+  when: detected_os_family | default('unknown') == 'unknown'
+  changed_when: false
+
+- name: Set OS family from file checks
+  set_fact:
+    detected_os_family: >-
+      {%- if detected_os_family | default('unknown') != 'unknown' -%}
+        {{ detected_os_family }}
+      {%- elif debian_file.stat.exists | default(false) -%}
+        debian
+      {%- elif redhat_file.stat.exists | default(false) -%}
+        redhat
+      {%- else -%}
+        unknown
+      {%- endif -%}
+  when: detected_os_family | default('unknown') == 'unknown'
+
+- name: Detect OS family via command (last resort, very lightweight)
+  shell: |
+    if [ -f /etc/debian_version ]; then
+      echo "debian"
+    elif [ -f /etc/redhat-release ]; then
+      echo "redhat"
+    else
+      echo "unknown"
+    fi
+  register: os_family_cmd
+  changed_when: false
+  when: detected_os_family | default('unknown') == 'unknown'
+
+- name: Set final OS family and system
+  set_fact:
+    final_os_family: "{{ detected_os_family | default(os_family_cmd.stdout | default('unknown')) }}"
+    final_system: "{{ detected_system | default('Linux') }}"
+
+- name: Display detected OS family
+  debug:
+    msg: "Detected OS family: {{ final_os_family }} (from facts: {{ ansible_os_family is defined }})"
+
+- name: Prepare package removal metadata (Debian/Ubuntu) - PostgreSQL nodes
+  set_fact:
+    cleanup_apt_packages:
+      - "postgresql-{{ postgresql_version }}"
+      - "postgresql-client-{{ postgresql_version }}"
+      - "postgresql-contrib-{{ postgresql_version }}"
+      - postgresql-common
+      - patroni
+      - etcd
+      - etcd-server
+      - etcd-client
+      - pgbouncer
+      - haproxy
+      - python3-etcd
+      - python3-psycopg2
+    cleanup_apt_exporters:
+      - prometheus-node-exporter
+      - prometheus-postgres-exporter
+  when: 
+    - final_os_family | lower == 'debian'
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - is_mysql_engine | default(false) == false
+    - is_redis_engine | default(false) == false
+    - is_mongodb_engine | default(false) == false
+    - is_clickhouse_engine | default(false) == false
+    - is_elasticsearch_engine | default(false) == false
+
+- name: Prepare package removal metadata (Debian/Ubuntu) - PgBouncer nodes
+  set_fact:
+    cleanup_apt_packages:
+      - pgbouncer
+      - haproxy
+    cleanup_apt_exporters:
+      - prometheus-node-exporter
+  when: 
+    - final_os_family | lower == 'debian'
+    - current_node_role | default('unknown') == 'pgbouncer'
+
+- name: Prepare package removal metadata (Debian/Ubuntu) - HAProxy nodes
+  set_fact:
+    cleanup_apt_packages:
+      - haproxy
+    cleanup_apt_exporters:
+      - prometheus-node-exporter
+  when: 
+    - final_os_family | lower == 'debian'
+    - current_node_role | default('unknown') in ['haproxy', 'load_balancer']
+
+- name: Prepare package removal metadata (RedHat/CentOS) - PostgreSQL nodes
+  set_fact:
+    cleanup_yum_packages:
+      - "postgresql{{ postgresql_version }}"
+      - "postgresql{{ postgresql_version }}-server"
+      - "postgresql{{ postgresql_version }}-contrib"
+      - patroni
+      - etcd
+      - etcd-server
+      - pgbouncer
+      - haproxy
+      - python3-etcd
+      - python3-psycopg2
+    cleanup_yum_exporters:
+      - prometheus-node-exporter
+      - prometheus-postgres-exporter
+      - node_exporter
+      - postgres_exporter
+  when: 
+    - final_os_family | lower == 'redhat'
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - is_mysql_engine | default(false) == false
+    - is_redis_engine | default(false) == false
+    - is_mongodb_engine | default(false) == false
+    - is_clickhouse_engine | default(false) == false
+    - is_elasticsearch_engine | default(false) == false
+
+- name: Prepare package removal metadata (RedHat/CentOS) - PgBouncer nodes
+  set_fact:
+    cleanup_yum_packages:
+      - pgbouncer
+      - haproxy
+    cleanup_yum_exporters:
+      - prometheus-node-exporter
+      - node_exporter
+  when: 
+    - final_os_family | lower == 'redhat'
+    - current_node_role | default('unknown') == 'pgbouncer'
+
+- name: Prepare package removal metadata (RedHat/CentOS) - HAProxy nodes
+  set_fact:
+    cleanup_yum_packages:
+      - haproxy
+    cleanup_yum_exporters:
+      - prometheus-node-exporter
+      - node_exporter
+  when: 
+    - final_os_family | lower == 'redhat'
+    - current_node_role | default('unknown') in ['haproxy', 'load_balancer']
+
+- name: Extend package removal metadata for Redis (APT)
+  set_fact:
+    cleanup_apt_packages: "{{ (cleanup_apt_packages | default([])) + ['redis-server', 'redis-tools'] }}"
+  when:
+    - final_os_family | lower == 'debian'
+    - is_redis_engine | default(false)
+
+- name: Extend package removal metadata for Redis (YUM/DNF)
+  set_fact:
+    cleanup_yum_packages: "{{ (cleanup_yum_packages | default([])) + ['redis'] }}"
+  when:
+    - final_os_family | lower == 'redhat'
+    - is_redis_engine | default(false)
+
+- name: Prepare package removal metadata for MongoDB (APT)
+  set_fact:
+    cleanup_apt_packages:
+      - mongodb-org
+      - mongodb-org-server
+      - mongodb-org-mongos
+      - mongodb-org-tools
+      - mongodb-database-tools
+    cleanup_apt_exporters: "{{ (cleanup_apt_exporters | default([])) + ['prometheus-node-exporter'] }}"
+  when:
+    - final_os_family | lower == 'debian'
+    - is_mongodb_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Prepare package removal metadata for MongoDB (YUM/DNF)
+  set_fact:
+    cleanup_yum_packages:
+      - mongodb-org
+      - mongodb-org-server
+      - mongodb-org-mongos
+      - mongodb-org-tools
+      - mongodb-database-tools
+    cleanup_yum_exporters: "{{ (cleanup_yum_exporters | default([])) + ['prometheus-node-exporter', 'node_exporter'] }}"
+  when:
+    - final_os_family | lower == 'redhat'
+    - is_mongodb_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Prepare package removal metadata for ClickHouse (APT)
+  set_fact:
+    cleanup_apt_packages:
+      - clickhouse-server
+      - clickhouse-client
+      - clickhouse-common-static
+    cleanup_apt_exporters: "{{ (cleanup_apt_exporters | default([])) + ['prometheus-node-exporter'] }}"
+  when:
+    - final_os_family | lower == 'debian'
+    - is_clickhouse_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Prepare package removal metadata for ClickHouse (YUM/DNF)
+  set_fact:
+    cleanup_yum_packages:
+      - clickhouse-server
+      - clickhouse-client
+      - clickhouse-common-static
+    cleanup_yum_exporters: "{{ (cleanup_yum_exporters | default([])) + ['prometheus-node-exporter', 'node_exporter'] }}"
+  when:
+    - final_os_family | lower == 'redhat'
+    - is_clickhouse_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Prepare package removal metadata for MySQL (APT)
+  set_fact:
+    cleanup_apt_packages: >-
+      {%- if mysql_vendor | default('mysql') == 'mariadb' -%}
+        {{ ['mariadb-server', 'mariadb-client', 'mariadb-common', 'galera-4', 'galera-arbitrator-4'] }}
+      {%- elif mysql_vendor | default('mysql') == 'percona' -%}
+        {{ ['percona-xtradb-cluster-server', 'percona-xtradb-cluster-client', 'percona-xtradb-cluster-common', 'percona-xtrabackup-80', 'percona-xtrabackup-24', 'percona-release'] }}
+      {%- else -%}
+        {{ ['mysql-server', 'mysql-client', 'mysql-common'] }}
+      {%- endif -%}
+    cleanup_apt_exporters: "{{ (cleanup_apt_exporters | default([])) + ['prometheus-node-exporter', 'prometheus-mysqld-exporter'] }}"
+  when:
+    - final_os_family | lower == 'debian'
+    - is_mysql_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Prepare package removal metadata for MySQL (YUM/DNF)
+  set_fact:
+    cleanup_yum_packages: >-
+      {%- if mysql_vendor | default('mysql') == 'mariadb' -%}
+        {{ ['mariadb-server', 'mariadb', 'galera', 'galera-4'] }}
+      {%- elif mysql_vendor | default('mysql') == 'percona' -%}
+        {{ ['percona-xtradb-cluster-server', 'percona-xtradb-cluster', 'percona-xtrabackup-80', 'percona-xtrabackup-24', 'percona-release'] }}
+      {%- else -%}
+        {{ ['mysql-server', 'mysql'] }}
+      {%- endif -%}
+    cleanup_yum_exporters: "{{ (cleanup_yum_exporters | default([])) + ['prometheus-node-exporter', 'node_exporter', 'prometheus-mysqld-exporter', 'mysqld_exporter'] }}"
+  when:
+    - final_os_family | lower == 'redhat'
+    - is_mysql_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Extend package removal metadata for pgedge (APT) - ensure PostgreSQL packages removed
+  set_fact:
+    cleanup_apt_packages: "{{ (cleanup_apt_packages | default([])) + ['postgresql', 'postgresql-client', 'postgresql-contrib'] }}"
+  when:
+    - final_os_family | lower == 'debian'
+    - is_pgedge_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Set package removal metadata for pgedge when no PostgreSQL list yet (APT)
+  set_fact:
+    cleanup_apt_packages:
+      - "postgresql-{{ postgresql_version }}"
+      - "postgresql-client-{{ postgresql_version }}"
+      - "postgresql-contrib-{{ postgresql_version }}"
+      - postgresql
+      - postgresql-client
+      - postgresql-contrib
+      - postgresql-common
+      - prometheus-node-exporter
+      - prometheus-postgres-exporter
+    cleanup_apt_exporters:
+      - prometheus-node-exporter
+      - prometheus-postgres-exporter
+  when:
+    - final_os_family | lower == 'debian'
+    - is_pgedge_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - cleanup_apt_packages is not defined or cleanup_apt_packages | length == 0
+
+# ============================================
+# STOP SERVICES
+# ============================================
+
+- name: Stop pgedge and PostgreSQL services (pgedge engine)
+  become: yes
+  shell: |
+    set +e
+    for svc in pgedge postgresql "postgresql@{{ postgresql_version }}-main" postgresql@{{ postgresql_version }}; do
+      systemctl stop "$svc" 2>/dev/null || true
+      systemctl disable "$svc" 2>/dev/null || true
+    done
+    pkill -9 -u postgres postgres 2>/dev/null || true
+    sleep 2
+  args:
+    executable: /bin/bash
+  ignore_errors: yes
+  when:
+    - is_pgedge_engine | default(false)
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Patroni service (PostgreSQL HA nodes only — skip standalone)
+  become: yes
+  systemd:
+    name: "{{ patroni_service_name }}"
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  register: stop_patroni_result
+  when:
+    - not (is_mysql_engine | default(false))
+    - not (is_postgresql_standalone | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop default Patroni service (fallback, PostgreSQL HA nodes only)
+  become: yes
+  systemd:
+    name: "patroni"
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - not (is_postgresql_standalone | default(false))
+    - patroni_service_name != 'patroni'
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Check if Patroni service was stopped
+  debug:
+    msg: "Patroni service {{ 'stopped' if stop_patroni_result.changed else 'was not running or already stopped' }}"
+  when:
+    - not (is_mysql_engine | default(false))
+    - not (is_postgresql_standalone | default(false))
+    - current_node_role | default('unknown') != 'pgbouncer'
+    - stop_patroni_result is defined
+
+- name: Stop PostgreSQL process (if still running, PostgreSQL nodes only)
+  become: yes
+  shell: |
+    PG_BIN="/usr/lib/postgresql/{{ postgresql_version }}/bin"
+    DATA_DIR="{{ data_directory }}"
+    
+    # Try to stop PostgreSQL gracefully using pg_ctl
+    if [ -f "$PG_BIN/pg_ctl" ] && [ -d "$DATA_DIR" ]; then
+      sudo -u postgres $PG_BIN/pg_ctl stop -D "$DATA_DIR" -m fast || true
+    fi
+    
+    # Kill any remaining PostgreSQL processes
+    pkill -9 -u postgres postgres || true
+    sleep 2
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Etcd service (PostgreSQL nodes only)
+  become: yes
+  systemd:
+    name: etcd
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Redis service (redis-server) if present
+  become: yes
+  systemd:
+    name: redis-server
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Redis service (redis) if present
+  become: yes
+  systemd:
+    name: redis
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Redis Sentinel service if present
+  become: yes
+  systemd:
+    name: redis-sentinel
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop MySQL Galera bootstrap services (mysql-galera-bootstrap, mysql@bootstrap) if present
+  become: yes
+  shell: |
+    systemctl stop mysql-galera-bootstrap 2>/dev/null || true
+    systemctl stop mysql@bootstrap 2>/dev/null || true
+    systemctl disable mysql-galera-bootstrap 2>/dev/null || true
+    systemctl disable mysql@bootstrap 2>/dev/null || true
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Stop MySQL service (mysql) if present
+  become: yes
+  systemd:
+    name: mysql
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Stop MySQL service (mariadb) if present
+  become: yes
+  systemd:
+    name: mariadb
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - mysql_vendor | default('mysql') == 'mariadb'
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Stop MySQL service (mysqld) if present
+  become: yes
+  systemd:
+    name: mysqld
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Stop MySQL Exporter service if present
+  become: yes
+  systemd:
+    name: mysqld_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Kill any remaining MySQL/MariaDB processes (aggressive cleanup)
+  become: yes
+  shell: |
+    # Kill all MySQL/MariaDB processes with multiple attempts
+    for i in {1..3}; do
+      pkill -9 mysqld || true
+      pkill -9 mysql || true
+      pkill -9 mariadbd || true
+      pkill -9 mariadbd-safe || true
+      pkill -9 mysqld_safe || true
+      pkill -9 mysql_upgrade || true
+      sleep 2
+    done
+    
+    # Final verification
+    if pgrep -f "mysqld|mariadbd|mysql" > /dev/null; then
+      echo "WARNING: Some processes may still be running:"
+      pgrep -af "mysqld|mariadbd|mysql" || true
+    else
+      echo "All MySQL/MariaDB processes stopped successfully"
+    fi
+  ignore_errors: yes
+  failed_when: false
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Stop MongoDB service (mongod)
+  become: yes
+  systemd:
+    name: mongod
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Kill any remaining mongod processes (MongoDB)
+  become: yes
+  shell: |
+    pkill -9 mongod || true
+    pkill -9 mongos || true
+    sleep 2
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop MongoDB shard units (config / shard / mongos)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: no
+  loop:
+    - mongod-config
+    - mongod-shard
+    - mongos
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Elasticsearch service
+  become: yes
+  systemd:
+    name: elasticsearch
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_elasticsearch_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Kill remaining elasticsearch java processes (best-effort)
+  become: yes
+  shell: |
+    pkill -9 -f org.elasticsearch.bootstrap.Elasticsearch || true
+    sleep 2
+  ignore_errors: yes
+  failed_when: false
+  when:
+    - is_elasticsearch_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Orchestrator and ProxySQL (MySQL Orchestrator topology)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: no
+  loop:
+    - orchestrator
+    - proxysql
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - is_mysql_orchestrator_proxysql | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop ClickHouse service (clickhouse-server)
+  become: yes
+  systemd:
+    name: clickhouse-server
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Kill any remaining clickhouse processes
+  become: yes
+  shell: |
+    pkill -9 clickhouse || true
+    sleep 2
+  args:
+    executable: /bin/bash
+  ignore_errors: yes
+  failed_when: false
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop PgBouncer service
+  become: yes
+  systemd:
+    name: pgbouncer
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  register: stop_pgbouncer_result
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Check if PgBouncer service was stopped
+  debug:
+    msg: "PgBouncer service {{ 'stopped' if stop_pgbouncer_result.changed else 'was not running or already stopped' }}"
+  when: stop_pgbouncer_result is defined
+
+- name: Stop PgBouncer process (if still running)
+  become: yes
+  shell: |
+    # Kill any remaining PgBouncer processes
+    pkill -9 pgbouncer || true
+    sleep 1
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Check if HAProxy service exists
+  become: yes
+  command: systemctl list-unit-files haproxy.service
+  register: haproxy_service_check
+  changed_when: false
+  failed_when: false
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Stop HAProxy service
+  become: yes
+  systemd:
+    name: haproxy
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when: 
+    - final_system | default('Linux') != "Darwin"
+    - haproxy_service_check.rc == 0
+
+- name: Stop HAProxy process (if still running)
+  become: yes
+  shell: |
+    # Kill any remaining HAProxy processes
+    pkill -9 haproxy || true
+    sleep 1
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Stop Prometheus exporters (postgres_exporter, PostgreSQL nodes only)
+  become: yes
+  systemd:
+    name: postgres_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop Prometheus exporters (node_exporter)
+  become: yes
+  systemd:
+    name: node_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Stop Redis exporter service if present
+  become: yes
+  systemd:
+    name: redis_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop ClickHouse exporter service if present
+  become: yes
+  systemd:
+    name: clickhouse_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Stop mongodb_exporter service if present
+  become: yes
+  systemd:
+    name: mongodb_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Kill remaining Patroni processes (PostgreSQL only, aggressive cleanup)
+  become: yes
+  shell: |
+    # Kill patroni processes (PostgreSQL HA – skip for MySQL/MariaDB/Percona)
+    pgrep -x patroni && pkill -9 -x patroni || true
+    pgrep -x python && pgrep -af "patroni" | awk '{print $1}' | xargs -r kill -9 || true
+    sleep 1
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Kill remaining etcd processes (PostgreSQL only, aggressive cleanup)
+  become: yes
+  shell: |
+    # Kill etcd processes (used by Patroni – skip for MySQL/MariaDB/Percona)
+    pgrep -x etcd && pkill -9 -x etcd || true
+    sleep 1
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove etcd data directory (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/lib/etcd
+    - /var/lib/etcd/default
+    - /var/lib/etcd/member
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove etcd configuration files
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/etcd
+    - /etc/default/etcd
+    - /etc/etcd/etcd.conf
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove etcd systemd service files
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/etcd.service
+    - /usr/lib/systemd/system/etcd.service
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+# ============================================
+# REMOVE PACKAGES / BINARIES
+# ============================================
+
+- name: Progress | Removing exporter packages (APT) [1/4]
+  debug:
+    msg: "Removing packages via apt: {{ cleanup_apt_exporters | join(', ') }}"
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_exporters is defined
+
+- name: Wait for dpkg lock to be released
+  become: yes
+  shell: |
+    MAX_WAIT=300  # 5 minutes max wait
+    WAIT_INTERVAL=5
+    ELAPSED=0
+    while [ $ELAPSED -lt $MAX_WAIT ]; do
+      if ! lsof /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && ! lsof /var/lib/dpkg/lock >/dev/null 2>&1; then
+        echo "dpkg lock is free"
+        exit 0
+      fi
+      echo "Waiting for dpkg lock to be released... (${ELAPSED}s/${MAX_WAIT}s)"
+      sleep $WAIT_INTERVAL
+      ELAPSED=$((ELAPSED + WAIT_INTERVAL))
+    done
+    echo "Timeout waiting for dpkg lock"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wait_dpkg_lock
+  failed_when: wait_dpkg_lock.rc != 0
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_exporters is defined
+  ignore_errors: yes
+
+- name: Remove exporter packages (APT)
+  become: yes
+  apt:
+    name: "{{ cleanup_apt_exporters }}"
+    state: absent
+    purge: yes
+    autoremove: yes
+  register: remove_apt_exporters
+  retries: 3
+  delay: 10
+  until: remove_apt_exporters is succeeded
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_exporters is defined
+
+- name: Progress | Removing exporter packages (YUM/DNF) [1/4]
+  debug:
+    msg: "Removing packages via yum/dnf: {{ cleanup_yum_exporters | join(', ') }}"
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_yum_exporters is defined
+
+- name: Remove exporter packages (YUM/DNF)
+  become: yes
+  yum:
+    name: "{{ cleanup_yum_exporters }}"
+    state: absent
+  register: remove_yum_exporters
+  ignore_errors: yes
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_yum_exporters is defined
+
+- name: Progress | Removing PostgreSQL/Patroni packages (APT) [2/4]
+  debug:
+    msg: "Removing database packages via apt: {{ cleanup_apt_packages | join(', ') }}"
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_packages is defined
+
+- name: Wait for dpkg lock to be released (before removing DB packages)
+  become: yes
+  shell: |
+    MAX_WAIT=300  # 5 minutes max wait
+    WAIT_INTERVAL=5
+    ELAPSED=0
+    while [ $ELAPSED -lt $MAX_WAIT ]; do
+      if ! lsof /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && ! lsof /var/lib/dpkg/lock >/dev/null 2>&1; then
+        echo "dpkg lock is free"
+        exit 0
+      fi
+      echo "Waiting for dpkg lock to be released... (${ELAPSED}s/${MAX_WAIT}s)"
+      sleep $WAIT_INTERVAL
+      ELAPSED=$((ELAPSED + WAIT_INTERVAL))
+    done
+    echo "Timeout waiting for dpkg lock"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wait_dpkg_lock_db
+  failed_when: wait_dpkg_lock_db.rc != 0
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_packages is defined
+  ignore_errors: yes
+
+- name: Unhold APT packages before removal (postgresql_pin_version sets apt-mark hold)
+  become: yes
+  shell: |
+    for pkg in {{ cleanup_apt_packages | join(' ') }}; do
+      apt-mark unhold "$pkg" 2>/dev/null || true
+    done
+  args:
+    executable: /bin/bash
+  register: unhold_apt_db
+  changed_when: false
+  failed_when: false
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_packages is defined
+    - cleanup_apt_packages | length > 0
+
+- name: Remove PostgreSQL/Patroni/Redis/MySQL packages (APT)
+  become: yes
+  apt:
+    name: "{{ cleanup_apt_packages }}"
+    state: absent
+    purge: yes
+    autoremove: yes
+  register: remove_apt_db
+  retries: 3
+  delay: 10
+  until: remove_apt_db is succeeded
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_apt_packages is defined
+    - cleanup_apt_packages | length > 0
+
+- name: Progress | Removing PostgreSQL/Patroni/Redis/MySQL packages (YUM/DNF) [2/4]
+  debug:
+    msg: "Removing database packages via yum/dnf: {{ cleanup_yum_packages | join(', ') }}"
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_yum_packages is defined
+    - cleanup_yum_packages | length > 0
+
+- name: Remove PostgreSQL/Patroni/Redis/MySQL packages (YUM/DNF)
+  become: yes
+  yum:
+    name: "{{ cleanup_yum_packages }}"
+    state: absent
+  register: remove_yum_db
+  ignore_errors: yes
+  when:
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_yum_packages is defined
+    - cleanup_yum_packages | length > 0
+
+- name: Progress | Removing tarball exporter binaries [3/4]
+  debug:
+    msg:
+      - "Removing exporter binaries from filesystem"
+      - " - node_exporter: {{ node_exporter_binary_path | default('/usr/local/bin/node_exporter') }}"
+      - " - postgres_exporter: {{ postgres_exporter_binary_path | default('/usr/local/bin/postgres_exporter') }}"
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove node_exporter binary (tar installation)
+  become: yes
+  file:
+    path: "{{ node_exporter_binary_path | default('/usr/local/bin/node_exporter') }}"
+    state: absent
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove postgres_exporter binary (tar installation, PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ postgres_exporter_binary_path | default('/usr/local/bin/postgres_exporter') }}"
+    state: absent
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove redis_exporter binary (tar installation, Redis nodes only)
+  become: yes
+  file:
+    path: "/usr/local/bin/redis_exporter"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove clickhouse_exporter binary (ClickHouse nodes only)
+  become: yes
+  file:
+    path: "{{ clickhouse_exporter_binary_path | default('/usr/local/bin/clickhouse_exporter') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove ClickHouse exporter systemd service file (ClickHouse nodes only)
+  become: yes
+  file:
+    path: /etc/systemd/system/clickhouse_exporter.service
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove mongodb_exporter binary (MongoDB nodes only)
+  become: yes
+  file:
+    path: "{{ mongodb_exporter_binary_path | default('/usr/local/bin/mongodb_exporter') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove mongodb_exporter systemd service file (MongoDB nodes only)
+  become: yes
+  file:
+    path: /etc/systemd/system/mongodb_exporter.service
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove mysqld_exporter binary (tar installation, MySQL nodes only)
+  become: yes
+  file:
+    path: "/usr/local/bin/mysqld_exporter"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL exporter systemd service file (MySQL nodes only)
+  become: yes
+  file:
+    path: /etc/systemd/system/mysqld_exporter.service
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL exporter config file
+  become: yes
+  file:
+    path: /var/lib/prometheus/.my.cnf
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove Galera/MySQL client wrapper (if created by mysql_galera role)
+  become: yes
+  file:
+    path: /usr/local/bin/mysql
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Cleanup extracted exporter archives
+  become: yes
+  shell: |
+    rm -rf /tmp/node_exporter-* /tmp/postgres_exporter-* /tmp/redis_exporter-* /tmp/mysqld_exporter-* /tmp/clickhouse_exporter_build /tmp/mongodb_exporter-* || true
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Cleanup exporter archive files
+  become: yes
+  shell: |
+    rm -f /tmp/*exporter*.tar.gz /tmp/*exporter*.tar || true
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+# ============================================
+# CLEANUP ETCD STATE
+# ============================================
+
+- name: Prepare etcd endpoints from etcd_hosts
+  set_fact:
+    etcd_endpoints: >-
+      {%- if etcd_hosts is defined and etcd_hosts -%}
+        {%- if etcd_hosts is string -%}
+          {{ etcd_hosts }}
+        {%- elif etcd_hosts is iterable and etcd_hosts is not string -%}
+          {%- set endpoints = [] -%}
+          {%- for host in etcd_hosts -%}
+            {%- if host is mapping -%}
+              {%- set ip = host.ip | default(host.host | default(host)) -%}
+              {%- set port = host.port | default(2379) -%}
+              {%- set _ = endpoints.append(ip ~ ':' ~ port | string) -%}
+            {%- else -%}
+              {%- set _ = endpoints.append(host ~ ':2379') -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ endpoints | join(',') }}
+        {%- else -%}
+          localhost:2379
+        {%- endif -%}
+      {%- else -%}
+        localhost:2379
+      {%- endif -%}
+
+- name: Cleanup etcd cluster state (PostgreSQL nodes only)
+  become: yes
+  shell: |
+    ETCD_ENDPOINTS="{{ etcd_endpoints }}"
+    CLUSTER_SCOPE="{{ cluster_scope | default('') }}"
+    NAMESPACE="{{ etcd_namespace | default('/patroni') }}"
+    
+    # If cluster_scope is provided, construct the etcd key path
+    if [ -n "$CLUSTER_SCOPE" ]; then
+      ETCD_KEY="${NAMESPACE}/${CLUSTER_SCOPE}"
+      
+      # Try to delete cluster state using etcdctl
+      if command -v etcdctl >/dev/null 2>&1; then
+        echo "Attempting to cleanup etcd key: $ETCD_KEY"
+        echo "Using etcd endpoints: $ETCD_ENDPOINTS"
+        
+        # Try v3 API first (prefix delete)
+        etcdctl --endpoints="$ETCD_ENDPOINTS" del --prefix "$ETCD_KEY" 2>&1 || true
+        
+        # Also try v2 API for compatibility (recursive delete)
+        etcdctl --endpoints="$ETCD_ENDPOINTS" rm --recursive "$ETCD_KEY" 2>&1 || true
+        
+        # Also try to delete common Patroni keys individually
+        etcdctl --endpoints="$ETCD_ENDPOINTS" del "${ETCD_KEY}/leader" 2>&1 || true
+        etcdctl --endpoints="$ETCD_ENDPOINTS" del "${ETCD_KEY}/members" 2>&1 || true
+        etcdctl --endpoints="$ETCD_ENDPOINTS" del "${ETCD_KEY}/initialize" 2>&1 || true
+        etcdctl --endpoints="$ETCD_ENDPOINTS" del "${ETCD_KEY}/failover" 2>&1 || true
+        etcdctl --endpoints="$ETCD_ENDPOINTS" del "${ETCD_KEY}/history" 2>&1 || true
+        
+        echo "Etcd cleanup completed for key: $ETCD_KEY"
+      else
+        echo "etcdctl not found, skipping etcd cleanup"
+      fi
+    else
+      echo "No cluster scope provided, skipping etcd cleanup"
+    fi
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+    - cleanup_etcd | default(true)
+
+- name: Display etcd cleanup status
+  debug:
+    msg: "Etcd state cleanup completed (may have failed if etcd is not accessible)"
+
+# ============================================
+# REMOVE DATA AND CONFIG FILES
+# ============================================
+
+- name: Get current timestamp for backup filename
+  shell: date +%s
+  register: backup_timestamp
+  changed_when: false
+  when: 
+    - backup_before_delete | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Backup data directory before deletion (if backup requested)
+  become: yes
+  archive:
+    path: "{{ data_directory }}"
+    dest: "/tmp/postgresql_data_backup_{{ cluster_name | default('unknown') }}_{{ backup_timestamp.stdout | default(ansible_date_time.epoch | default('unknown')) }}.tar.gz"
+    format: gz
+  when: 
+    - backup_before_delete | default(false)
+    - final_system | default('Linux') != "Darwin"
+  ignore_errors: yes
+
+- name: Remove PostgreSQL data directory (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ data_directory }}"
+    state: absent
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+  ignore_errors: yes
+
+- name: Find all PostgreSQL data directories (PostgreSQL nodes only)
+  become: yes
+  find:
+    paths: /var/lib/postgresql
+    patterns: "*"
+    file_type: directory
+  register: pg_data_dirs
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove all PostgreSQL data directories (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pg_data_dirs.files | default([]) }}"
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove PostgreSQL config directories (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/postgresql
+    - /etc/postgresql-common
+    - /var/lib/postgresql
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove PostgreSQL runtime directory (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: /var/run/postgresql
+    state: absent
+  ignore_errors: yes
+  when: 
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Redis data directories (Redis nodes only)
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ redis_data_dir | default('/var/lib/redis') }}"
+    - "{{ redis_log_dir | default('/var/log/redis') }}"
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Redis config directory (Redis nodes only)
+  become: yes
+  file:
+    path: "{{ redis_conf_dir | default('/etc/redis') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Get MySQL data directory from node config or use default
+  set_fact:
+    mysql_data_directory: "{{ mysql_data_directory | default('/var/lib/mysql') }}"
+  when:
+    - is_mysql_engine | default(false)
+
+- name: Remove MySQL data directory (MySQL nodes only)
+  become: yes
+  file:
+    path: "{{ mysql_data_directory | default('/var/lib/mysql') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL/MariaDB log directories (MySQL nodes only)
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ mysql_log_directory | default('/var/log/mysql') }}"
+    - /var/log/mariadb
+    - /var/log/mysqld
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL/MariaDB main config file (MySQL nodes only)
+  become: yes
+  file:
+    path: /etc/my.cnf
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL config directory (MySQL nodes only)
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/mysql
+    - /etc/my.cnf.d
+    - /etc/mysql/conf.d
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL runtime directory (MySQL nodes only)
+  become: yes
+  file:
+    path: /var/run/mysqld
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL systemd service files (MySQL nodes only)
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/mysql.service
+    - /etc/systemd/system/mariadb.service
+    - /etc/systemd/system/mysqld.service
+    - /etc/systemd/system/mysql-galera-bootstrap.service
+    - /lib/systemd/system/mysql.service
+    - /lib/systemd/system/mariadb.service
+    - /lib/systemd/system/mysqld.service
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MySQL Galera bootstrap config (Percona mysql@bootstrap env file)
+  become: yes
+  file:
+    path: /etc/default/mysql.bootstrap
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Run systemd daemon-reload after removing MySQL units (MySQL nodes only)
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when:
+    - is_mysql_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove MongoDB data directory (MongoDB nodes only)
+  become: yes
+  file:
+    path: "{{ mongodb_data_dir | default('/var/lib/mongodb') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove MongoDB log directory (MongoDB nodes only)
+  become: yes
+  file:
+    path: "{{ mongodb_log_dir | default('/var/log/mongodb') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove MongoDB config file (MongoDB nodes only)
+  become: yes
+  file:
+    path: "{{ mongodb_conf_file | default('/etc/mongod.conf') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove MongoDB systemd service file (MongoDB nodes only)
+  become: yes
+  file:
+    path: /etc/systemd/system/mongod.service
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove MongoDB shard config and unit files
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/mongod-config.conf
+    - /etc/mongod-shard.conf
+    - /etc/mongos.conf
+    - /etc/systemd/system/mongod-config.service
+    - /etc/systemd/system/mongod-shard.service
+    - /etc/systemd/system/mongos.service
+  ignore_errors: yes
+  when:
+    - is_mongodb_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Elasticsearch data directory
+  become: yes
+  file:
+    path: "{{ elasticsearch_data_dir | default('/var/lib/elasticsearch') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_elasticsearch_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Elasticsearch log directory
+  become: yes
+  file:
+    path: "{{ elasticsearch_log_dir | default('/var/log/elasticsearch') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_elasticsearch_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Elasticsearch config directory
+  become: yes
+  file:
+    path: /etc/elasticsearch
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_elasticsearch_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Elasticsearch packages (Debian)
+  become: yes
+  apt:
+    name: elasticsearch
+    state: absent
+    purge: yes
+  ignore_errors: yes
+  when:
+    - is_elasticsearch_engine | default(false)
+    - final_os_family | default('') | lower == 'debian'
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove ProxySQL / Orchestrator data and config
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/lib/proxysql
+    - /etc/proxysql.cnf
+    - /etc/orchestrator.conf.json
+    - /var/lib/orchestrator
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - is_mysql_orchestrator_proxysql | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove ProxySQL / Orchestrator packages (Debian)
+  become: yes
+  apt:
+    name:
+      - proxysql
+      - orchestrator
+    state: absent
+    purge: yes
+  ignore_errors: yes
+  when:
+    - is_mysql_engine | default(false)
+    - is_mysql_orchestrator_proxysql | default(false)
+    - final_os_family | default('') | lower == 'debian'
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove ClickHouse data directory
+  become: yes
+  file:
+    path: "{{ clickhouse_data_dir | default('/var/lib/clickhouse') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove ClickHouse log directory
+  become: yes
+  file:
+    path: "{{ clickhouse_log_dir | default('/var/log/clickhouse') }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove ClickHouse config.d (custom config snippets)
+  become: yes
+  file:
+    path: "/etc/clickhouse-server/config.d"
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_clickhouse_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Redis exporter service file (if exists)
+  become: yes
+  file:
+    path: /etc/systemd/system/redis_exporter.service
+    state: absent
+  ignore_errors: yes
+  when:
+    - is_redis_engine | default(false)
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove Patroni config files (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ patroni_config_path }}"
+    state: absent
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove default Patroni config (fallback, PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "/etc/patroni/patroni.yml"
+    state: absent
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - patroni_config_path != '/etc/patroni/patroni.yml'
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Find all Patroni config files matching pattern (PostgreSQL nodes only)
+  become: yes
+  find:
+    paths: /etc/patroni
+    patterns: "patroni-{{ postgresql_port }}*.yml"
+    file_type: file
+  register: patroni_config_files
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove all matching Patroni config files (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ patroni_config_files.files | default([]) }}"
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove entire Patroni config directory (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: /etc/patroni
+    state: absent
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove HAProxy config files
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/haproxy/haproxy.cfg"
+    - "/etc/haproxy/haproxy-{{ postgresql_port }}.cfg"
+    - "/etc/haproxy/haproxy-{{ cluster_name | default('') }}.cfg"
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Find HAProxy config files
+  become: yes
+  find:
+    paths: /etc/haproxy
+    patterns: "haproxy*.cfg"
+    file_type: file
+  register: haproxy_config_files
+  when: final_system | default('Linux') != "Darwin"
+  ignore_errors: yes
+
+- name: Remove all HAProxy config files
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ haproxy_config_files.files | default([]) }}"
+  ignore_errors: yes
+
+- name: Remove HAProxy systemd service file
+  become: yes
+  file:
+    path: "/etc/systemd/system/haproxy.service"
+    state: absent
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove entire HAProxy config directory
+  become: yes
+  file:
+    path: /etc/haproxy
+    state: absent
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove PgBouncer config files
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/etc/pgbouncer/pgbouncer.ini"
+    - "/etc/pgbouncer/userlist.txt"
+    - "/etc/pgbouncer/pgbouncer-{{ postgresql_port }}.ini"
+    - "/etc/pgbouncer/pgbouncer-{{ cluster_name | default('') }}.ini"
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Find PgBouncer config files
+  become: yes
+  find:
+    paths: /etc/pgbouncer
+    patterns: "pgbouncer*.ini"
+    file_type: file
+  register: pgbouncer_config_files
+  when: final_system | default('Linux') != "Darwin"
+  ignore_errors: yes
+
+- name: Remove all PgBouncer config files
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pgbouncer_config_files.files | default([]) }}"
+  ignore_errors: yes
+
+- name: Remove PgBouncer systemd service file
+  become: yes
+  file:
+    path: "/etc/systemd/system/pgbouncer.service"
+    state: absent
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Find PgBouncer systemd service files
+  become: yes
+  find:
+    paths: /etc/systemd/system
+    patterns: "pgbouncer*.service"
+    file_type: file
+  register: pgbouncer_service_files
+  when: final_system | default('Linux') != "Darwin"
+  ignore_errors: yes
+
+- name: Remove all PgBouncer systemd service files
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pgbouncer_service_files.files | default([]) }}"
+  ignore_errors: yes
+
+- name: Remove PgBouncer process (if still running)
+  become: yes
+  shell: |
+    # Kill any remaining PgBouncer processes
+    pkill -9 pgbouncer || true
+    sleep 1
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove entire PgBouncer config directory
+  become: yes
+  file:
+    path: /etc/pgbouncer
+    state: absent
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove PgBouncer runtime directory
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/run/pgbouncer
+    - /var/log/pgbouncer
+    - /var/lib/pgbouncer
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove Patroni systemd service file (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "/etc/systemd/system/{{ patroni_service_name }}.service"
+    state: absent
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Remove default Patroni systemd service file (fallback, PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "/etc/systemd/system/patroni.service"
+    state: absent
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - patroni_service_name != 'patroni'
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Find all Patroni systemd service files (PostgreSQL nodes only)
+  become: yes
+  find:
+    paths: /etc/systemd/system
+    patterns: "patroni-{{ postgresql_port }}*.service"
+    file_type: file
+  register: patroni_service_files
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+    - final_system | default('Linux') != "Darwin"
+
+- name: Remove all matching Patroni systemd service files (PostgreSQL nodes only)
+  become: yes
+  file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ patroni_service_files.files | default([]) }}"
+  ignore_errors: yes
+  when:
+    - not (is_mysql_engine | default(false))
+    - current_node_role | default('unknown') not in ['pgbouncer', 'haproxy', 'load_balancer']
+
+- name: Reload systemd daemon
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when: final_system | default('Linux') != "Darwin"
+  ignore_errors: yes
+
+# ============================================
+# CLEANUP ANSIBLE TEMPORARY FILES
+# ============================================
+
+- name: Remove Ansible temporary files
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "/tmp/ansible_*"
+    - "/tmp/.ansible_*"
+    - "/var/tmp/ansible_*"
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+- name: Remove .pgpass file (if exists)
+  become: yes
+  file:
+    path: "/var/lib/postgresql/.pgpass"
+    state: absent
+  ignore_errors: yes
+  when: final_system | default('Linux') != "Darwin"
+
+# ============================================
+# CLEANUP SUMMARY
+# ============================================
+
+- name: Display cleanup summary
+  debug:
+    msg:
+      - "✅ Cleanup completed for cluster: {{ cluster_name | default('unknown') }}"
+      - "   Node role: {{ current_node_role | default('unknown') }}"
+      - "   - Services stopped and disabled"
+      - "   - All processes killed (PostgreSQL, Patroni, Etcd, PgBouncer, HAProxy, MySQL/MariaDB)"
+      - "   - Data directories removed:"
+      - "       - PostgreSQL: {{ data_directory }}, /var/lib/postgresql/, /etc/postgresql/"
+      - "       - MySQL/MariaDB: {{ mysql_data_directory | default('/var/lib/mysql') }}, /var/log/mysql, /var/log/mariadb, /etc/mysql/, /etc/my.cnf"
+      - "       - Redis: {{ redis_data_dir | default('/var/lib/redis') }}, {{ redis_conf_dir | default('/etc/redis') }}"
+      - "       - Etcd: /var/lib/etcd/, /etc/etcd/"
+      - "       - PgBouncer: /etc/pgbouncer/, /var/lib/pgbouncer/"
+      - "       - HAProxy: /etc/haproxy/"
+      - "       - Patroni: /etc/patroni/"
+      - "   - Config files removed (database, exporters, systemd)"
+      - "   - Packages removed (DB, Patroni, Etcd, PgBouncer, HAProxy, Exporters)"
+      - "   - Etcd cluster state cleaned (if accessible)"
+      - "   - Temporary and runtime files removed"
+

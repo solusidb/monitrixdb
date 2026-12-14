@@ -1,0 +1,94 @@
+---
+# Best-effort prometheus-community elasticsearch_exporter install (non-fatal).
+- name: Set elasticsearch_exporter arch
+  set_fact:
+    elasticsearch_exporter_arch: "{{ 'arm64' if ansible_architecture in ['aarch64', 'arm64'] else 'amd64' }}"
+  when: elasticsearch_exporter_install | default(true) | bool
+
+- name: Set elasticsearch_exporter download names
+  set_fact:
+    elasticsearch_exporter_tarball: "elasticsearch_exporter-{{ elasticsearch_exporter_version }}.linux-{{ elasticsearch_exporter_arch }}.tar.gz"
+    elasticsearch_exporter_dir: "elasticsearch_exporter-{{ elasticsearch_exporter_version }}.linux-{{ elasticsearch_exporter_arch }}"
+  when: elasticsearch_exporter_install | default(true) | bool
+
+- name: Install elasticsearch_exporter (best-effort)
+  when: elasticsearch_exporter_install | default(true) | bool
+  block:
+    - name: Ensure prometheus user exists
+      become: yes
+      user:
+        name: prometheus
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+
+    - name: Download elasticsearch_exporter
+      become: yes
+      get_url:
+        url: "https://github.com/prometheus-community/elasticsearch_exporter/releases/download/v{{ elasticsearch_exporter_version }}/{{ elasticsearch_exporter_tarball }}"
+        dest: "/tmp/{{ elasticsearch_exporter_tarball }}"
+        mode: "0644"
+        timeout: 60
+
+    - name: Unarchive elasticsearch_exporter
+      become: yes
+      unarchive:
+        src: "/tmp/{{ elasticsearch_exporter_tarball }}"
+        dest: /tmp
+        remote_src: yes
+        creates: "/tmp/{{ elasticsearch_exporter_dir }}/elasticsearch_exporter"
+
+    - name: Install elasticsearch_exporter binary
+      become: yes
+      copy:
+        src: "/tmp/{{ elasticsearch_exporter_dir }}/elasticsearch_exporter"
+        dest: "{{ elasticsearch_exporter_binary_path }}"
+        owner: prometheus
+        group: prometheus
+        mode: "0755"
+        remote_src: yes
+
+    - name: Create elasticsearch_exporter systemd unit
+      become: yes
+      copy:
+        dest: /etc/systemd/system/elasticsearch_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Prometheus Elasticsearch Exporter
+          Wants=network-online.target
+          After=network-online.target elasticsearch.service
+
+          [Service]
+          User=prometheus
+          Group=prometheus
+          Type=simple
+          ExecStart={{ elasticsearch_exporter_binary_path }} --es.uri=http://127.0.0.1:{{ elasticsearch_http_port }} --web.listen-address={{ elasticsearch_exporter_listen_address }}:{{ elasticsearch_exporter_port }}
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start elasticsearch_exporter
+      become: yes
+      systemd:
+        name: elasticsearch_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: Cleanup elasticsearch_exporter temp files
+      become: yes
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/{{ elasticsearch_exporter_tarball }}"
+        - "/tmp/{{ elasticsearch_exporter_dir }}"
+  rescue:
+    - name: Warn elasticsearch_exporter install failed (non-fatal)
+      debug:
+        msg: "elasticsearch_exporter install failed; node_exporter still provides host metrics"

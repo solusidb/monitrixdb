@@ -1,0 +1,25 @@
+[Unit]
+Description=PostgreSQL {{ postgresql_version }} (pgEdge)
+Documentation=https://pgedge.com/
+After=network.target local-fs.target
+
+[Service]
+Type=forking
+User=pgedge
+Group=postgres
+
+Environment=PGDATA={{ pgedge_init_data_dir }}
+Environment=PATH={{ (pg_bin_dir.stdout | default('')) | trim }}:/usr/bin:/bin
+
+ExecStart={{ (pg_bin_dir.stdout | default('')) | trim }}/pg_ctl -D ${PGDATA} -l ${PGDATA}/logfile -o "-p {{ postgresql_port }}" start
+ExecStop={{ (pg_bin_dir.stdout | default('')) | trim }}/pg_ctl -D ${PGDATA} stop -m fast
+ExecReload={{ (pg_bin_dir.stdout | default('')) | trim }}/pg_ctl -D ${PGDATA} reload
+
+PIDFile={{ pgedge_init_data_dir }}/postmaster.pid
+
+TimeoutSec=120
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

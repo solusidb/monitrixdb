@@ -1,0 +1,15 @@
+---
+# Configure PITR: PostgreSQL WAL archiving or MySQL binlog archive.
+# Set pitr_engine: postgresql | mysql (default postgresql).
+
+- name: Display PITR engine
+  debug:
+    msg: "PITR engine={{ pitr_engine | default('postgresql') }}"
+
+- name: Include PostgreSQL WAL PITR
+  include_tasks: postgresql_wal.yml
+  when: (pitr_engine | default('postgresql') | lower) in ['postgresql', 'postgres', 'pgsql', 'timescaledb', 'pgedge']
+
+- name: Include MySQL binlog PITR
+  include_tasks: mysql_binlog.yml
+  when: (pitr_engine | default('postgresql') | lower) in ['mysql', 'mariadb', 'percona', 'galera']

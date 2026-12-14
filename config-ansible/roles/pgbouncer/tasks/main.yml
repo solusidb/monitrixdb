@@ -1,0 +1,323 @@
+---
+# ================================================================
+# STEP 0: Ensure temporary directories exist
+# ================================================================
+- name: Ensure temporary directories exist and are writable
+  become: yes
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "1777"
+    owner: root
+    group: root
+  loop:
+    - /tmp
+    - /var/tmp
+    - /opt/tmp
+  ignore_errors: yes
+
+# ================================================================
+# STEP 1: Install PgBouncer package first
+# ================================================================
+- name: Wait for dpkg lock to be released (before installing PgBouncer)
+  become: yes
+  shell: |
+    MAX_WAIT=300  # 5 minutes max wait
+    WAIT_INTERVAL=5
+    ELAPSED=0
+    while [ $ELAPSED -lt $MAX_WAIT ]; do
+      if ! lsof /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && ! lsof /var/lib/dpkg/lock >/dev/null 2>&1; then
+        echo "dpkg lock is free"
+        exit 0
+      fi
+      LOCK_PID=$(lsof /var/lib/dpkg/lock-frontend 2>/dev/null | tail -n 1 | awk '{print $2}' || echo "unknown")
+      echo "Waiting for dpkg lock to be released... (${ELAPSED}s/${MAX_WAIT}s) - Lock held by PID: ${LOCK_PID}"
+      sleep $WAIT_INTERVAL
+      ELAPSED=$((ELAPSED + WAIT_INTERVAL))
+    done
+    echo "Timeout waiting for dpkg lock"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wait_dpkg_lock_pgbouncer
+  failed_when: wait_dpkg_lock_pgbouncer.rc != 0
+  when: ansible_os_family == "Debian"
+  ignore_errors: yes
+
+- name: Install PgBouncer
+  become: yes
+  apt:
+    name: pgbouncer
+    state: present
+    update_cache: yes
+  register: pgbouncer_install_result
+  retries: 3
+  delay: 10
+  until: pgbouncer_install_result is succeeded
+  when: ansible_os_family == "Debian"
+
+# Ensure postgres user exists (needed for PgBouncer)
+- name: Ensure postgres group exists
+  become: yes
+  group:
+    name: postgres
+    state: present
+    system: yes
+
+- name: Ensure postgres user exists
+  become: yes
+  user:
+    name: postgres
+    group: postgres
+    system: yes
+    shell: /bin/bash
+    home: /var/lib/postgresql
+    create_home: no
+
+# Create required directories for PgBouncer
+- name: Create PgBouncer log directory
+  become: yes
+  file:
+    path: /var/log/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+
+- name: Create PgBouncer run directory
+  become: yes
+  file:
+    path: /var/run/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+
+- name: Create PgBouncer lib directory
+  become: yes
+  file:
+    path: /var/lib/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+
+- name: Check if PgBouncer config exists
+  become: yes
+  stat:
+    path: /etc/pgbouncer/pgbouncer.ini
+  register: pgbouncer_config_file
+
+- name: Backup default PgBouncer config
+  become: yes
+  command: cp /etc/pgbouncer/pgbouncer.ini /etc/pgbouncer/pgbouncer.ini.backup
+  when: pgbouncer_config_file.stat.exists
+
+- name: Create PgBouncer config directory
+  become: yes
+  file:
+    path: /etc/pgbouncer
+    state: directory
+    mode: '0755'
+
+- name: Configure PgBouncer
+  become: yes
+  template:
+    src: pgbouncer.ini.j2
+    dest: /etc/pgbouncer/pgbouncer.ini
+    mode: '0640'
+    owner: postgres
+    group: postgres
+
+- name: Create PgBouncer userlist file
+  become: yes
+  template:
+    src: userlist.txt.j2
+    dest: /etc/pgbouncer/userlist.txt
+    mode: '0640'
+    owner: postgres
+    group: postgres
+
+# Create default userlist if template failed
+- name: Create default PgBouncer userlist if not exists
+  become: yes
+  copy:
+    dest: /etc/pgbouncer/userlist.txt
+    content: |
+      # PgBouncer userlist
+      "{{ db_user | default('postgres') }}" "{{ db_password | default('postgres') }}"
+    mode: '0640'
+    owner: postgres
+    group: postgres
+    force: no
+
+- name: Verify PgBouncer configuration file exists and is readable
+  become: yes
+  stat:
+    path: /etc/pgbouncer/pgbouncer.ini
+  register: pgbouncer_config_stat
+
+- name: Check PgBouncer config file permissions
+  become: yes
+  assert:
+    that:
+      - pgbouncer_config_stat.stat.exists
+      - pgbouncer_config_stat.stat.readable
+    fail_msg: "PgBouncer config file does not exist or is not readable"
+    success_msg: "PgBouncer config file exists and is readable"
+
+# Ensure PgBouncer systemd service is configured correctly
+- name: Check if custom PgBouncer systemd service exists
+  become: yes
+  stat:
+    path: /etc/systemd/system/pgbouncer.service
+  register: pgbouncer_custom_service
+
+- name: Create PgBouncer systemd override directory
+  become: yes
+  file:
+    path: /etc/systemd/system/pgbouncer.service.d
+    state: directory
+    mode: '0755'
+
+- name: Create PgBouncer systemd override for proper user/group
+  become: yes
+  copy:
+    dest: /etc/systemd/system/pgbouncer.service.d/override.conf
+    mode: '0644'
+    content: |
+      [Service]
+      User=postgres
+      Group=postgres
+      RuntimeDirectory=pgbouncer
+      RuntimeDirectoryMode=0755
+
+- name: Reload systemd daemon
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Check if PgBouncer service is running
+  become: yes
+  shell: systemctl is-active pgbouncer || echo "inactive"
+  register: pgbouncer_service_status
+  changed_when: false
+  failed_when: false
+
+- name: Stop PgBouncer service if running
+  become: yes
+  systemd:
+    name: pgbouncer
+    state: stopped
+  when: pgbouncer_service_status.stdout == 'active'
+  ignore_errors: yes
+
+- name: Wait for PgBouncer to stop
+  pause:
+    seconds: 2
+  when: pgbouncer_service_status.stdout == 'active'
+
+- name: Enable and start PgBouncer service
+  become: yes
+  systemd:
+    name: pgbouncer
+    state: started
+    enabled: true
+    daemon_reload: yes
+  register: pgbouncer_start_result
+  failed_when: false
+
+- name: Display PgBouncer start result
+  debug:
+    msg: "PgBouncer start result: {{ pgbouncer_start_result }}"
+  when: pgbouncer_start_result is defined
+
+- name: Get PgBouncer service logs if failed
+  become: yes
+  shell: journalctl -u pgbouncer -n 50 --no-pager 2>/dev/null || echo "No logs available"
+  register: pgbouncer_logs
+  when: pgbouncer_start_result.failed | default(false)
+  changed_when: false
+
+- name: Display PgBouncer logs if failed
+  debug:
+    msg: "{{ pgbouncer_logs.stdout_lines | default(['No logs']) }}"
+  when: pgbouncer_start_result.failed | default(false)
+
+- name: Fail if PgBouncer did not start
+  fail:
+    msg: "PgBouncer failed to start. Check logs above for details."
+  when: pgbouncer_start_result.failed | default(false)
+
+- name: Check PgBouncer service status
+  become: yes
+  systemd:
+    name: pgbouncer
+  register: pgbouncer_final_status
+
+- name: Display PgBouncer status
+  debug:
+    msg: "PgBouncer service is {{ 'running' if pgbouncer_final_status.status.ActiveState == 'active' else 'stopped' }}"
+
+# ================================================================
+# STEP 2: Install exporters AFTER PgBouncer is running
+# ================================================================
+- name: Check if node_exporter service exists
+  become: yes
+  stat:
+    path: /etc/systemd/system/node_exporter.service
+  register: node_exporter_unit_file
+  when: ansible_system != 'Darwin'
+
+- name: Read node_exporter systemd unit file
+  become: yes
+  slurp:
+    src: /etc/systemd/system/node_exporter.service
+  register: node_exporter_unit_content
+  when:
+    - ansible_system != 'Darwin'
+    - node_exporter_unit_file.stat.exists | default(false)
+
+- name: Check if pgbouncer is already in unit-include pattern
+  set_fact:
+    pgbouncer_already_included: "{{ 'pgbouncer' in (node_exporter_unit_content.content | b64decode | string) }}"
+  when:
+    - ansible_system != 'Darwin'
+    - node_exporter_unit_file.stat.exists | default(false)
+    - node_exporter_unit_content.content is defined
+
+- name: Update node_exporter systemd unit to include pgbouncer service
+  become: yes
+  replace:
+    path: /etc/systemd/system/node_exporter.service
+    regexp: "\\)\\.service\\$'"
+    replace: "|pgbouncer\\.service$'"
+  when:
+    - ansible_system != 'Darwin'
+    - node_exporter_unit_file.stat.exists | default(false)
+    - pgbouncer_already_included is defined
+    - pgbouncer_already_included | bool == false
+  notify: restart node_exporter
+
+- name: Reload systemd daemon after updating node_exporter unit
+  become: yes
+  systemd:
+    daemon_reload: yes
+  when:
+    - ansible_system != 'Darwin'
+    - node_exporter_unit_file.stat.exists | default(false)
+
+- name: Install exporters for monitoring (node_exporter + pgbouncer_exporter)
+  include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_postgres: false
+    prometheus_exporter_install_haproxy: false
+    prometheus_exporter_install_pgbouncer: true
+    pgbouncer_exporter_connection_string: "postgres://{{ db_user | default('postgres') }}:{{ db_password | default('postgres') }}@localhost:{{ pgbouncer_listen_port | default(6432) }}/pgbouncer?sslmode=disable"
+    node_exporter_systemd_unit_include: "^(haproxy|node_exporter|prometheus-node-exporter|postgres_exporter|prometheus-postgres-exporter|pgbouncer|pgbouncer_exporter)\\.service$"
+  when:
+    - ansible_system != 'Darwin'
+    - pgbouncer_final_status.status.ActiveState == 'active'
+

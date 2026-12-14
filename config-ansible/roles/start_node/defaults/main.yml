@@ -1,0 +1,31 @@
+---
+# Default variables for start_node role
+
+# Database engine (postgresql, mysql, redis)
+engine: postgresql
+
+# Port configurations
+postgresql_port: 5432
+mysql_port: 3306
+redis_port: 6379
+
+# Timeouts
+wait_for_postgres_timeout: 180
+wait_for_mysql_timeout: 180
+wait_for_redis_timeout: 180
+
+# Retry configurations
+pg_isready_retries: 6
+pg_isready_delay: 5
+# MySQL: longer defaults — Galera IST/SST after stop/start needs time
+mysql_ping_retries: 12
+mysql_ping_delay: 5
+wsrep_synced_retries: 60
+wsrep_synced_delay: 10
+redis_ping_retries: 6
+redis_ping_delay: 5
+galera_cluster: false
+
+# Exporter options
+start_exporters: true
+start_node_exporter: false

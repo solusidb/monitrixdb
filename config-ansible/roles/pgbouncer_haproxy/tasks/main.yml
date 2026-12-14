@@ -1,0 +1,496 @@
+---
+# ============================================================
+# PgBouncer and HAProxy Installation Role
+# Also installs etcd if this node is needed as 3rd etcd member
+# ============================================================
+
+# Determine if this node should run etcd (when there are only 2 DB nodes)
+- name: Build database nodes list
+  set_fact:
+    all_db_nodes_pgbh: "{{ (primary_nodes | default([])) + (replica_nodes | default([])) }}"
+
+- name: Determine if this node should run etcd
+  set_fact:
+    install_etcd_on_this_node: "{{ (all_db_nodes_pgbh | length == 2) and (ansible_default_ipv4.address == (pgbouncer_node_ip | default('')) or ansible_default_ipv4.address == (haproxy_node_ip | default(''))) }}"
+
+- name: Display etcd decision
+  debug:
+    msg: |
+      PgBouncer/HAProxy Node Configuration:
+      - Database nodes: {{ all_db_nodes_pgbh | length }}
+      - This node IP: {{ ansible_default_ipv4.address }}
+      - PgBouncer IP: {{ pgbouncer_node_ip | default('not set') }}
+      - HAProxy IP: {{ haproxy_node_ip | default('not set') }}
+      - Install etcd on this node: {{ install_etcd_on_this_node }}
+      - Reason: {{ 'Only 2 DB nodes, need 3rd etcd member for quorum' if install_etcd_on_this_node else 'Enough DB nodes for etcd quorum' }}
+
+# ============================================================
+# Install etcd if needed for quorum (3rd member)
+# ============================================================
+- name: Install etcd for 3rd cluster member
+  block:
+    - name: Install etcd package (Debian/Ubuntu)
+      become: yes
+      apt:
+        name: etcd
+        state: present
+        update_cache: yes
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      when: ansible_os_family == "Debian"
+      register: etcd_install_result
+      failed_when: false
+
+    - name: Install etcd package (RedHat/CentOS)
+      become: yes
+      yum:
+        name: etcd
+        state: present
+      when: ansible_os_family == "RedHat"
+      register: etcd_install_result_rh
+      failed_when: false
+
+    - name: Check if etcd binary exists
+      stat:
+        path: /usr/bin/etcd
+      register: etcd_binary_check
+
+    - name: Install etcd via dpkg if apt failed (OOM recovery)
+      become: yes
+      shell: |
+        if [ ! -f /usr/bin/etcd ]; then
+          cd /tmp
+          apt-get download etcd etcd-client etcd-server 2>/dev/null || true
+          if ls *.deb 2>/dev/null; then
+            DEBIAN_FRONTEND=noninteractive dpkg --skip-triggers --force-confdef --force-confold -i *.deb 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get -f install -y --no-install-recommends -o DPkg::Options::=--skip-triggers 2>&1 || true
+            rm -f *.deb
+          fi
+        fi
+        test -f /usr/bin/etcd || exit 1
+      args:
+        creates: /usr/bin/etcd
+      when: 
+        - ansible_os_family == "Debian"
+        - not (etcd_binary_check.stat.exists | default(false))
+
+    - name: Create etcd user
+      become: yes
+      user:
+        name: etcd
+        system: yes
+        shell: /bin/bash
+        home: /var/lib/etcd
+        create_home: yes
+
+    - name: Create etcd data directory
+      become: yes
+      file:
+        path: /var/lib/etcd
+        state: directory
+        owner: etcd
+        group: etcd
+        mode: '0755'
+
+    # Build etcd cluster string (all DB nodes + this node)
+    - name: Build etcd cluster nodes list
+      set_fact:
+        etcd_cluster_nodes_pgbh: "{{ all_db_nodes_pgbh + [ansible_default_ipv4.address] }}"
+
+    - name: Build etcd initial cluster string
+      set_fact:
+        etcd_initial_cluster_string_pgbh: "{% for node in etcd_cluster_nodes_pgbh %}{{ node }}=http://{{ node }}:2380{% if not loop.last %},{% endif %}{% endfor %}"
+
+    - name: Create /etc/default/etcd configuration
+      become: yes
+      copy:
+        dest: /etc/default/etcd
+        mode: '0644'
+        content: |
+          # etcd configuration - PgBouncer/HAProxy node (3rd etcd member)
+          # Cluster nodes: {{ etcd_cluster_nodes_pgbh | join(', ') }}
+          ETCD_NAME={{ ansible_default_ipv4.address }}
+          ETCD_DATA_DIR=/var/lib/etcd
+          ETCD_LISTEN_CLIENT_URLS=http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS=http://{{ ansible_default_ipv4.address }}:2379
+          ETCD_LISTEN_PEER_URLS=http://0.0.0.0:2380
+          ETCD_INITIAL_ADVERTISE_PEER_URLS=http://{{ ansible_default_ipv4.address }}:2380
+          ETCD_INITIAL_CLUSTER_TOKEN=dbaas-etcd-{{ cluster_name | default('default') }}
+          ETCD_INITIAL_CLUSTER={{ etcd_initial_cluster_string_pgbh }}
+          ETCD_INITIAL_CLUSTER_STATE=new
+
+    - name: Create etcd systemd service
+      become: yes
+      copy:
+        dest: /etc/systemd/system/etcd.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=etcd key-value store (3rd member for Patroni quorum)
+          After=network.target
+
+          [Service]
+          Type=notify
+          EnvironmentFile=-/etc/default/etcd
+          ExecStart=/usr/bin/etcd
+          Restart=always
+          RestartSec=5
+          User=etcd
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Enable and start etcd service
+      become: yes
+      systemd:
+        name: etcd
+        enabled: yes
+        state: started
+        daemon_reload: yes
+
+    - name: Wait for etcd to be ready
+      become: yes
+      shell: |
+        for i in $(seq 1 30); do
+          if etcdctl endpoint health 2>/dev/null; then
+            echo "etcd is healthy"
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "etcd health check timeout"
+        exit 1
+      register: etcd_health_check
+      failed_when: false
+      changed_when: false
+
+    - name: Display etcd health status
+      debug:
+        msg: "{{ etcd_health_check.stdout_lines | default(['etcd health check not run']) }}"
+
+  when: install_etcd_on_this_node | bool
+
+# ============================================================
+# Install PgBouncer
+# ============================================================
+- name: Wait for dpkg lock to be released (before installing PgBouncer)
+  become: yes
+  shell: |
+    MAX_WAIT=300  # 5 minutes max wait
+    WAIT_INTERVAL=5
+    ELAPSED=0
+    while [ $ELAPSED -lt $MAX_WAIT ]; do
+      if ! lsof /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && ! lsof /var/lib/dpkg/lock >/dev/null 2>&1; then
+        echo "dpkg lock is free"
+        exit 0
+      fi
+      LOCK_PID=$(lsof /var/lib/dpkg/lock-frontend 2>/dev/null | tail -n 1 | awk '{print $2}' || echo "unknown")
+      echo "Waiting for dpkg lock to be released... (${ELAPSED}s/${MAX_WAIT}s) - Lock held by PID: ${LOCK_PID}"
+      sleep $WAIT_INTERVAL
+      ELAPSED=$((ELAPSED + WAIT_INTERVAL))
+    done
+    echo "Timeout waiting for dpkg lock"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wait_dpkg_lock_pgbouncer
+  failed_when: wait_dpkg_lock_pgbouncer.rc != 0
+  when: 
+    - ansible_os_family == "Debian"
+    - install_pgbouncer | default(true)
+  ignore_errors: yes
+
+- name: Install PgBouncer (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: pgbouncer
+    state: present
+    update_cache: yes
+  register: pgbouncer_install_result
+  retries: 3
+  delay: 10
+  until: pgbouncer_install_result is succeeded
+  when: 
+    - ansible_os_family == "Debian"
+    - install_pgbouncer | default(true)
+
+- name: Install PgBouncer (RedHat/CentOS)
+  become: yes
+  yum:
+    name: pgbouncer
+    state: present
+  when: 
+    - ansible_os_family == "RedHat"
+    - install_pgbouncer | default(true)
+
+# Ensure postgres user exists (needed for PgBouncer)
+- name: Ensure postgres group exists
+  become: yes
+  group:
+    name: postgres
+    state: present
+    system: yes
+  when: install_pgbouncer | default(true)
+
+- name: Ensure postgres user exists
+  become: yes
+  user:
+    name: postgres
+    group: postgres
+    system: yes
+    shell: /bin/bash
+    home: /var/lib/postgresql
+    create_home: no
+  when: install_pgbouncer | default(true)
+
+# Create required directories for PgBouncer
+- name: Create PgBouncer log directory
+  become: yes
+  file:
+    path: /var/log/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+  when: install_pgbouncer | default(true)
+
+- name: Create PgBouncer run directory
+  become: yes
+  file:
+    path: /var/run/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+  when: install_pgbouncer | default(true)
+
+- name: Create PgBouncer lib directory
+  become: yes
+  file:
+    path: /var/lib/pgbouncer
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+  when: install_pgbouncer | default(true)
+
+# ============================================================
+# Install HAProxy
+# ============================================================
+- name: Wait for dpkg lock to be released (before installing HAProxy)
+  become: yes
+  shell: |
+    MAX_WAIT=300  # 5 minutes max wait
+    WAIT_INTERVAL=5
+    ELAPSED=0
+    while [ $ELAPSED -lt $MAX_WAIT ]; do
+      if ! lsof /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && ! lsof /var/lib/dpkg/lock >/dev/null 2>&1; then
+        echo "dpkg lock is free"
+        exit 0
+      fi
+      LOCK_PID=$(lsof /var/lib/dpkg/lock-frontend 2>/dev/null | tail -n 1 | awk '{print $2}' || echo "unknown")
+      echo "Waiting for dpkg lock to be released... (${ELAPSED}s/${MAX_WAIT}s) - Lock held by PID: ${LOCK_PID}"
+      sleep $WAIT_INTERVAL
+      ELAPSED=$((ELAPSED + WAIT_INTERVAL))
+    done
+    echo "Timeout waiting for dpkg lock"
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wait_dpkg_lock_haproxy
+  failed_when: wait_dpkg_lock_haproxy.rc != 0
+  when: 
+    - ansible_os_family == "Debian"
+    - install_haproxy | default(true)
+  ignore_errors: yes
+
+- name: Install HAProxy (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: haproxy
+    state: present
+    update_cache: no
+  register: haproxy_install_result
+  retries: 3
+  delay: 10
+  until: haproxy_install_result is succeeded
+  when: 
+    - ansible_os_family == "Debian"
+    - install_haproxy | default(true)
+
+- name: Install HAProxy (RedHat/CentOS)
+  become: yes
+  yum:
+    name: haproxy
+    state: present
+  when: 
+    - ansible_os_family == "RedHat"
+    - install_haproxy | default(true)
+
+# ============================================================
+# Configure PgBouncer
+# ============================================================
+- name: Ensure PgBouncer config directory exists
+  become: yes
+  file:
+    path: /etc/pgbouncer
+    state: directory
+    mode: '0755'
+  when: install_pgbouncer | default(true)
+
+- name: Configure PgBouncer
+  become: yes
+  template:
+    src: pgbouncer.ini.j2
+    dest: /etc/pgbouncer/pgbouncer.ini
+    mode: '0640'
+    owner: postgres
+    group: postgres
+  when: install_pgbouncer | default(true)
+  notify: restart pgbouncer
+
+- name: Create PgBouncer userlist
+  become: yes
+  template:
+    src: userlist.txt.j2
+    dest: /etc/pgbouncer/userlist.txt
+    mode: '0640'
+    owner: postgres
+    group: postgres
+  when: install_pgbouncer | default(true)
+  notify: restart pgbouncer
+
+# ============================================================
+# Configure HAProxy
+# ============================================================
+- name: Ensure HAProxy config directory exists
+  become: yes
+  file:
+    path: /etc/haproxy
+    state: directory
+    mode: '0755'
+  when: install_haproxy | default(true)
+
+- name: Configure HAProxy
+  become: yes
+  template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    mode: '0644'
+  when: install_haproxy | default(true)
+  notify: restart haproxy
+
+# ============================================================
+# Configure PgBouncer systemd
+# ============================================================
+- name: Create PgBouncer systemd override directory
+  become: yes
+  file:
+    path: /etc/systemd/system/pgbouncer.service.d
+    state: directory
+    mode: '0755'
+  when: install_pgbouncer | default(true)
+
+- name: Create PgBouncer systemd override for proper user/group
+  become: yes
+  copy:
+    dest: /etc/systemd/system/pgbouncer.service.d/override.conf
+    mode: '0644'
+    content: |
+      [Service]
+      User=postgres
+      Group=postgres
+      RuntimeDirectory=pgbouncer
+      RuntimeDirectoryMode=0755
+  when: install_pgbouncer | default(true)
+
+# ============================================================
+# Enable and start services
+# ============================================================
+- name: Reload systemd daemon
+  become: yes
+  systemd:
+    daemon_reload: yes
+
+- name: Enable and start PgBouncer
+  become: yes
+  systemd:
+    name: pgbouncer
+    state: started
+    enabled: yes
+  when: install_pgbouncer | default(true)
+  register: pgbouncer_start_result
+  failed_when: false
+
+- name: Get PgBouncer service logs if failed
+  become: yes
+  shell: journalctl -u pgbouncer -n 30 --no-pager 2>/dev/null || echo "No logs available"
+  register: pgbouncer_logs
+  when: 
+    - install_pgbouncer | default(true)
+    - pgbouncer_start_result.failed | default(false)
+  changed_when: false
+
+- name: Display PgBouncer logs if failed
+  debug:
+    msg: "{{ pgbouncer_logs.stdout_lines | default(['No logs']) }}"
+  when: 
+    - install_pgbouncer | default(true)
+    - pgbouncer_start_result.failed | default(false)
+
+- name: Enable and start HAProxy
+  become: yes
+  systemd:
+    name: haproxy
+    state: started
+    enabled: yes
+  when: install_haproxy | default(true)
+  register: haproxy_start_result
+  failed_when: false
+
+- name: Flush handlers so HAProxy restarts with new config before listen checks
+  meta: flush_handlers
+  when: install_haproxy | default(true)
+
+- name: Verify HAProxy stats port 8404 is listening
+  become: yes
+  shell: |
+    set -e
+    for i in 1 2 3 4 5; do
+      if ss -tln | grep -q ':8404 '; then
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "HAProxy stats :8404 not listening; restarting once"
+    systemctl restart haproxy
+    sleep 2
+    ss -tln | grep -q ':8404 '
+  args:
+    executable: /bin/bash
+  when: install_haproxy | default(true)
+  register: haproxy_stats_listen
+  failed_when: false
+
+- name: Warn if HAProxy stats port is still down
+  debug:
+    msg: "HAProxy stats :8404 is not listening — haproxy_exporter will report haproxy_up=0. Check /etc/haproxy/haproxy.cfg and journalctl -u haproxy."
+  when:
+    - install_haproxy | default(true)
+    - haproxy_stats_listen.rc | default(0) != 0
+
+- name: Get HAProxy service logs if failed
+  become: yes
+  shell: journalctl -u haproxy -n 30 --no-pager 2>/dev/null || echo "No logs available"
+  register: haproxy_logs
+  when: 
+    - install_haproxy | default(true)
+    - haproxy_start_result.failed | default(false)
+  changed_when: false
+
+- name: Display HAProxy logs if failed
+  debug:
+    msg: "{{ haproxy_logs.stdout_lines | default(['No logs']) }}"
+  when: 
+    - install_haproxy | default(true)
+    - haproxy_start_result.failed | default(false)

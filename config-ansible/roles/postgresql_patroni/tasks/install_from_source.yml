@@ -1,0 +1,170 @@
+---
+# Install PostgreSQL from official source tarball when requested version is not in PGDG or native repos.
+# Agar tetap dapat versi yang diinginkan: jika paket tidak ada → download tar lalu compile.
+# Used only for postgresql_patroni (replica/primary-replica); not used by postgresql_pgedge (master-master).
+
+# Versi penuh bisa di-override (mis. postgresql_source_full_version_override: "17.8") agar tetap dapat versi yang diinginkan
+- name: Set full version for source tarball (major.patch)
+  set_fact:
+    postgresql_source_full_version: "{{ postgresql_source_full_version_override | default(postgresql_source_patch_map[postgresql_version | string] | default(postgresql_version | string + '.1')) }}"
+  vars:
+    postgresql_source_patch_map:
+      '17': '17.7'
+      '16': '16.3'
+      '15': '15.7'
+      '14': '14.10'
+      '13': '13.14'
+
+# Daftar patch fallback jika URL utama 404 (mis. 17.7 belum ada, coba 17.6, 17.5)
+- name: Set list of source versions to try (primary + fallback patches)
+  set_fact:
+    postgresql_source_versions_to_try: "{{ [postgresql_source_full_version] + (postgresql_source_fallback_patches[postgresql_version | string] | default([])) }}"
+  vars:
+    postgresql_source_fallback_patches:
+      '17': ['17.6', '17.5', '17.4']
+      '16': ['16.2', '16.1']
+      '15': ['15.6', '15.5']
+      '14': ['14.9', '14.8']
+      '13': ['13.13', '13.12']
+
+- name: Display PostgreSQL source install (version from form)
+  debug:
+    msg: "Installing PostgreSQL {{ postgresql_source_full_version }} from source (requested {{ postgresql_version }} not in PGDG/native). Will try: {{ postgresql_source_versions_to_try }}"
+
+- name: Install build dependencies for PostgreSQL source
+  apt:
+    name:
+      - build-essential
+      - libreadline-dev
+      - zlib1g-dev
+      - libssl-dev
+      - libsystemd-dev
+      - libxml2-dev
+      - libxslt1-dev
+      - libldap-dev
+      - libpam0g-dev
+      - libicu-dev
+      - curl
+      - bison
+      - flex
+    state: present
+    update_cache: yes
+  when: use_apt | default(false)
+
+- name: Create build directory for PostgreSQL source
+  file:
+    path: /tmp/pgbuild
+    state: directory
+    mode: '0755'
+
+- name: Download PostgreSQL source tarball (try primary then fallback patch versions)
+  get_url:
+    url: "https://ftp.postgresql.org/pub/source/v{{ item }}/postgresql-{{ item }}.tar.bz2"
+    dest: "/tmp/pgbuild/postgresql-{{ item }}.tar.bz2"
+    mode: '0644'
+  loop: "{{ postgresql_source_versions_to_try }}"
+  register: pg_source_downloads
+  retries: 2
+  delay: 3
+  ignore_errors: yes
+
+- name: Set which source version was downloaded successfully
+  set_fact:
+    postgresql_source_full_version: "{{ (pg_source_downloads.results | selectattr('failed', 'defined') | rejectattr('failed') | map(attribute='item') | first) | default(postgresql_source_full_version) }}"
+
+- name: Fail if no PostgreSQL source tarball could be downloaded
+  fail:
+    msg: "Tidak ada tarball PostgreSQL yang berhasil diunduh. Versi yang dicoba: {{ postgresql_source_versions_to_try }}. Coba set postgresql_source_full_version_override (mis. 17.6) atau periksa https://ftp.postgresql.org/pub/source/"
+  when: (pg_source_downloads.results | selectattr('failed', 'defined') | rejectattr('failed') | list | length) == 0
+
+- name: Extract PostgreSQL source tarball
+  unarchive:
+    src: "/tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}.tar.bz2"
+    dest: /tmp/pgbuild
+    remote_src: yes
+    creates: "/tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}/configure"
+
+- name: Configure PostgreSQL from source
+  shell: |
+    cd /tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}
+    ./configure --prefix=/usr/lib/postgresql/{{ postgresql_version }} \
+      --with-openssl --with-systemd --with-libxml --with-libxslt --with-icu
+  args:
+    creates: "/tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}/config.status"
+  register: pg_configure
+  changed_when: pg_configure.rc == 0
+  failed_when: false
+  ignore_errors: yes
+
+- name: Configure PostgreSQL from source (without ICU if ICU failed)
+  shell: |
+    cd /tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}
+    ./configure --prefix=/usr/lib/postgresql/{{ postgresql_version }} \
+      --with-openssl --with-systemd --with-libxml --with-libxslt --without-icu
+  args:
+    creates: "/tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}/config.status"
+  register: pg_configure_no_icu
+  when: pg_configure.rc != 0
+  changed_when: pg_configure_no_icu.rc == 0
+
+- name: Fail if configure failed (with and without ICU)
+  fail:
+    msg: "PostgreSQL configure failed. With ICU: {{ pg_configure.stderr | default('') }}. Without ICU: {{ pg_configure_no_icu.stderr | default('') }}"
+  when: pg_configure.rc != 0 and (pg_configure_no_icu is not defined or pg_configure_no_icu.rc != 0)
+
+- name: Build PostgreSQL from source
+  shell: make -j{{ ansible_processor_vcpus | default(2) }}
+  args:
+    chdir: "/tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}"
+
+- name: Install PostgreSQL from source
+  shell: make install
+  args:
+    chdir: "/tmp/pgbuild/postgresql-{{ postgresql_source_full_version }}"
+  become: yes
+
+- name: Ensure postgres user exists (for source install)
+  user:
+    name: postgres
+    system: yes
+    shell: /bin/bash
+    home: /var/lib/postgresql
+    create_home: yes
+  when: use_apt | default(false)
+
+- name: Create PostgreSQL data directory for source install
+  file:
+    path: "{{ data_directory | default('/var/lib/postgresql/' + (postgresql_version | default('14') | string) + '/main') }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+
+- name: Add PostgreSQL bin to PATH (profile.d) for source install
+  copy:
+    content: |
+      export PATH="/usr/lib/postgresql/{{ postgresql_version }}/bin:$PATH"
+    dest: /etc/profile.d/postgresql-path.sh
+    mode: '0644'
+
+- name: Symlink PostgreSQL binaries to /usr/local/bin (so psql/pg_config are findable)
+  file:
+    src: "/usr/lib/postgresql/{{ postgresql_version }}/bin/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+  loop:
+    - psql
+    - pg_config
+    - initdb
+    - pg_ctl
+    - postgres
+
+- name: Clean up build directory
+  file:
+    path: /tmp/pgbuild
+    state: absent
+  ignore_errors: yes
+
+- name: Mark PostgreSQL source install success
+  set_fact:
+    postgresql_install_from_source: true

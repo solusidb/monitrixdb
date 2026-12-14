@@ -1,0 +1,163 @@
+---
+- name: Install etcd with memory-saving options (prevent OOM)
+  become: yes
+  apt:
+    name: etcd
+    state: present
+    update_cache: no
+    force_apt_get: yes
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    DPKG_FORCE: confdef,confold
+    # Reduce memory usage during installation
+    DEBIAN_PRIORITY: critical
+  register: etcd_install_result
+  failed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Check if etcd binary exists (packages may be installed even if triggers failed)
+  stat:
+    path: /usr/bin/etcd
+  register: etcd_binary_check
+  when: ansible_os_family == "Debian"
+
+- name: Install etcd via dpkg if apt failed (OOM recovery - skip triggers)
+  shell: |
+    # OOM often happens during post-installation triggers (like man-db)
+    # Even if apt failed, packages might already be installed
+    # Check first, only install if binary is missing
+    if [ ! -f /usr/bin/etcd ]; then
+      cd /tmp
+      apt-get download etcd etcd-client etcd-server 2>/dev/null || true
+      if ls *.deb 2>/dev/null; then
+        # Install packages without running triggers (critical for OOM prevention)
+        DEBIAN_FRONTEND=noninteractive dpkg --skip-triggers --force-confdef --force-confold -i *.deb 2>&1 || true
+        # Fix any dependency issues without triggers
+        DEBIAN_FRONTEND=noninteractive apt-get -f install -y --no-install-recommends -o DPkg::Options::=--skip-triggers 2>&1 || true
+        rm -f *.deb
+      fi
+    fi
+    # Verify etcd is installed
+    test -f /usr/bin/etcd || exit 1
+  args:
+    creates: /usr/bin/etcd
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when: 
+    - ansible_os_family == "Debian"
+    - etcd_binary_check.stat.exists is not defined or not etcd_binary_check.stat.exists
+  register: etcd_dpkg_install
+  failed_when: false
+
+- name: Verify etcd is installed after recovery attempt
+  stat:
+    path: /usr/bin/etcd
+  register: etcd_binary_final
+  when: ansible_os_family == "Debian"
+
+- name: Fail if etcd installation completely failed
+  fail:
+    msg: "etcd installation failed. System may have run out of memory (OOM). Original error: {{ etcd_install_result.msg | default('Failed to fork during package installation') }}. Please increase system memory or swap space."
+  when:
+    - ansible_os_family == "Debian"
+    - etcd_binary_final.stat.exists is not defined or not etcd_binary_final.stat.exists
+
+- name: Create etcd config directory
+  become: yes
+  file:
+    path: /etc/etcd
+    state: directory
+    mode: '0755'
+
+- name: Configure etcd
+  become: yes
+  template:
+    src: etcd.conf.yml.j2
+    dest: /etc/etcd/etcd.conf.yml
+    mode: '0644'
+
+- name: Create systemd unit for etcd
+  become: yes
+  copy:
+    dest: /etc/systemd/system/etcd.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=etcd key-value store
+      After=network.target
+
+      [Service]
+      Type=notify
+      TimeoutStartSec=300
+      ExecStart=/usr/bin/etcd --config-file /etc/etcd/etcd.conf.yml
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Ensure etcd unit drop-in directory exists
+  become: yes
+  file:
+    path: /etc/systemd/system/etcd.service.d
+    state: directory
+    mode: '0755'
+
+- name: Force etcd to use config-file unit (ignore package env defaults)
+  become: yes
+  copy:
+    dest: /etc/systemd/system/etcd.service.d/override.conf
+    mode: '0644'
+    content: |
+      [Service]
+      TimeoutStartSec=300
+      EnvironmentFile=
+      Environment=
+      ExecStart=
+      ExecStart=/usr/bin/etcd --config-file /etc/etcd/etcd.conf.yml
+
+- name: Ensure etcd data directory permissions are strict
+  become: yes
+  file:
+    path: /var/lib/etcd
+    state: directory
+    mode: '0700'
+
+- name: Enable and start etcd
+  become: yes
+  systemd:
+    name: etcd
+    enabled: yes
+    state: restarted
+    daemon_reload: yes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

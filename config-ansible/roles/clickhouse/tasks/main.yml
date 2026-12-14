@@ -1,0 +1,243 @@
+---
+# ClickHouse server - install and configure (single node or cluster node)
+# Official repo: https://clickhouse.com/docs/en/install#from-deb-packages
+
+- name: Display ClickHouse configuration
+  debug:
+    msg: |
+      ClickHouse:
+        HTTP port: {{ clickhouse_http_port }}
+        TCP port: {{ clickhouse_tcp_port }}
+        Data dir: {{ clickhouse_data_dir }}
+
+- name: Install prerequisites (Debian/Ubuntu)
+  become: yes
+  apt:
+    name: [apt-transport-https, ca-certificates, curl, gnupg]
+    state: present
+    update_cache: yes
+  when: ansible_os_family == "Debian"
+
+- name: Add ClickHouse GPG key (Debian/Ubuntu)
+  become: yes
+  shell: |
+    curl -fsSL 'https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key' | \
+    gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg
+  args:
+    creates: /usr/share/keyrings/clickhouse-keyring.gpg
+  when: ansible_os_family == "Debian"
+
+- name: Set ClickHouse repo arch (Debian)
+  set_fact:
+    clickhouse_deb_arch: "{{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }}"
+  when: ansible_os_family == "Debian"
+
+- name: Add ClickHouse repository (Debian/Ubuntu)
+  become: yes
+  copy:
+    dest: "/etc/apt/sources.list.d/clickhouse.list"
+    content: "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg arch={{ clickhouse_deb_arch | default('amd64') }}] https://packages.clickhouse.com/deb {{ clickhouse_repo_channel | default('stable') }} main"
+    mode: '0644'
+  when: ansible_os_family == "Debian"
+
+- name: Update apt cache after adding ClickHouse repo (Debian/Ubuntu)
+  become: yes
+  apt:
+    update_cache: yes
+  when: ansible_os_family == "Debian"
+
+- name: Resolve the selected ClickHouse version
+  ansible.builtin.include_tasks: ../../vendor_version/tasks/resolve.yml
+  vars:
+    pin_package: clickhouse-server
+    pin_version: "{{ clickhouse_version }}"
+    pin_repo_marker: packages.clickhouse.com
+  when: ansible_os_family == "Debian"
+
+- name: Install the selected ClickHouse version (Debian/Ubuntu)
+  become: yes
+  apt:
+    name:
+      - "clickhouse-server={{ vendor_package_version }}"
+      - "clickhouse-client={{ vendor_package_version }}"
+      - "clickhouse-common-static={{ vendor_package_version }}"
+    state: present
+    allow_downgrade: yes
+  when: ansible_os_family == "Debian"
+
+- name: Confirm the installed ClickHouse version matches the selection
+  become: yes
+  shell: clickhouse-server --version
+  register: clickhouse_installed_version
+  changed_when: false
+  failed_when: clickhouse_version not in clickhouse_installed_version.stdout
+  when: ansible_os_family == "Debian"
+
+# RedHat/CentOS
+- name: Add ClickHouse repository (RedHat)
+  become: yes
+  yum_repository:
+    name: clickhouse
+    description: ClickHouse {{ clickhouse_repo_channel | default('stable') }}
+    baseurl: "https://packages.clickhouse.com/rpm/{{ clickhouse_repo_channel | default('stable') }}/"
+    gpgcheck: yes
+    gpgkey: "https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key"
+    enabled: yes
+  when: ansible_os_family == "RedHat"
+
+- name: Find ClickHouse package matching requested version (RedHat)
+  become: yes
+  shell: |
+    set -euo pipefail
+    (dnf -q list --showduplicates clickhouse-server 2>/dev/null || yum -q list available clickhouse-server --showduplicates) | awk '{print $2}' | grep -E '^{{ clickhouse_version }}([.+-]|$)' | tail -1 || true
+  args:
+    executable: /bin/bash
+  register: clickhouse_rpm_match
+  changed_when: false
+  when:
+    - ansible_os_family == "RedHat"
+    - clickhouse_version is defined
+    - clickhouse_version | length > 0
+
+- name: Refuse a RedHat ClickHouse install that is not the selected version
+  fail:
+    msg: "ClickHouse {{ clickhouse_version }} is not in the ClickHouse repository. Refusing a different package."
+  when:
+    - ansible_os_family == "RedHat"
+    - clickhouse_rpm_match.stdout | default('') | length == 0
+
+- name: Install the selected ClickHouse version (RedHat)
+  become: yes
+  yum:
+    name:
+      - "clickhouse-server-{{ clickhouse_rpm_match.stdout }}"
+      - "clickhouse-client-{{ clickhouse_rpm_match.stdout }}"
+    state: present
+  when:
+    - ansible_os_family == "RedHat"
+    - clickhouse_rpm_match.stdout | default('') | length > 0
+
+- name: Create ClickHouse data directory
+  become: yes
+  file:
+    path: "{{ clickhouse_data_dir }}"
+    state: directory
+    owner: "{{ clickhouse_user }}"
+    group: "{{ clickhouse_group }}"
+    mode: '0755'
+
+- name: Create ClickHouse log directory
+  become: yes
+  file:
+    path: "{{ clickhouse_log_dir }}"
+    state: directory
+    owner: "{{ clickhouse_user }}"
+    group: "{{ clickhouse_group }}"
+    mode: '0755'
+
+- name: Ensure config.d exists
+  become: yes
+  file:
+    path: /etc/clickhouse-server/config.d
+    state: directory
+    mode: '0755'
+
+- name: Size ClickHouse server memory from free RAM
+  ansible.builtin.include_tasks: memory.yml
+
+- name: Deploy ClickHouse memory cap
+  become: yes
+  template:
+    src: memory.xml.j2
+    dest: /etc/clickhouse-server/config.d/memory.xml
+    owner: root
+    group: root
+    mode: '0644'
+  when: (clickhouse_max_server_memory_bytes_effective | default(clickhouse_max_server_memory_bytes) | default(0) | int) > 0
+  notify: Restart ClickHouse
+
+- name: Deploy ClickHouse port overrides
+  become: yes
+  template:
+    src: custom-ports.xml.j2
+    dest: "/etc/clickhouse-server/config.d/custom-ports.xml"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart ClickHouse
+
+- name: Deploy ClickHouse listen host override
+  become: yes
+  template:
+    src: listen-host.xml.j2
+    dest: "/etc/clickhouse-server/config.d/listen-host.xml"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart ClickHouse
+
+- name: Flush handlers
+  meta: flush_handlers
+
+- name: Enable and start ClickHouse server
+  become: yes
+  systemd:
+    name: clickhouse-server
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+- name: Wait for ClickHouse HTTP port
+  become: yes
+  wait_for:
+    port: "{{ clickhouse_http_port }}"
+    host: "{{ clickhouse_listen_host | default('0.0.0.0') }}"
+    delay: 3
+    timeout: 60
+
+- name: ClickHouse node setup completed
+  debug:
+    msg: |
+      ClickHouse server configured.
+      HTTP port: {{ clickhouse_http_port }}, TCP port: {{ clickhouse_tcp_port }}
+      Connect: clickhouse-client or http://host:{{ clickhouse_http_port }}
+
+- name: Configure ClickHouse Keeper when this node is one of the first three
+  become: yes
+  copy:
+    dest: /etc/clickhouse-server/config.d/keeper.xml
+    mode: '0644'
+    content: |
+      <clickhouse>
+        <keeper_server>
+          <tcp_port>9181</tcp_port>
+          <server_id>{% for host in clickhouse_keeper_nodes %}{% if host == inventory_hostname or host == ansible_host | default(inventory_hostname) %}{{ loop.index }}{% endif %}{% endfor %}</server_id>
+          <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+          <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+          <raft_configuration>
+      {% for host in clickhouse_keeper_nodes %}
+            <server>
+              <id>{{ loop.index }}</id>
+              <hostname>{{ host }}</hostname>
+              <port>9234</port>
+            </server>
+      {% endfor %}
+          </raft_configuration>
+        </keeper_server>
+        <zookeeper>
+      {% for host in clickhouse_keeper_nodes %}
+          <node>
+            <host>{{ host }}</host>
+            <port>9181</port>
+          </node>
+      {% endfor %}
+        </zookeeper>
+      </clickhouse>
+  when:
+    - clickhouse_enable_keeper | default(false) | bool
+    - inventory_hostname in (clickhouse_keeper_nodes | default([]))
+  notify: Restart ClickHouse
+
+- name: Apply Keeper configuration before later roles
+  meta: flush_handlers
+  when: clickhouse_enable_keeper | default(false) | bool

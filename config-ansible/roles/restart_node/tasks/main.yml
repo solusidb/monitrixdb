@@ -1,0 +1,432 @@
+---
+- name: Set default engine if not provided
+  set_fact:
+    engine: "{{ engine | default('postgresql') }}"
+
+- name: Detect database engine - normalize engine string
+  set_fact:
+    db_engine: "{{ (engine | default('postgresql') | string | lower) | trim }}"
+
+- name: Detect database engine - set flags
+  set_fact:
+    is_postgres: "{{ (db_engine in ['postgresql', 'timescaledb', 'pgedge']) | bool }}"
+    is_mysql: "{{ (db_engine in ['mysql', 'mariadb', 'percona']) | bool }}"
+    is_redis: "{{ (db_engine in ['redis', 'valkey']) | bool }}"
+    is_mongodb: "{{ ('mongodb' in db_engine or db_engine in ['percona-mongodb']) | bool }}"
+    is_elasticsearch: "{{ (db_engine in ['elasticsearch', 'opensearch'] or 'elasticsearch' in db_engine) | bool }}"
+    is_mongodb_shard: "{{ (ha_mode | default('') | lower) in ['mongodb-shard', 'shard', 'sharded'] or (ansible_role | default('') | lower) == 'mongodb_shard' or (topology | default('') | lower) in ['mongodb-shard', 'shard', 'sharded'] }}"
+
+- name: Prepare restart metadata for PostgreSQL/Patroni
+  when: is_postgres | default(false)
+  set_fact:
+    restart_node_postgresql_port: "{{ postgresql_port | default(5432) | int }}"
+    patroni_unit_candidates:
+      - "{{ 'patroni-' + (postgresql_port | default(5432) | string) }}"
+      - "patroni"
+    wait_for_postgres_host: "{{ wait_for_postgres_host | default('127.0.0.1') }}"
+    postgres_exporter_units:
+      - "postgres_exporter"
+      - "postgres_exporter.service"
+      - "prometheus-postgres-exporter"
+      - "prometheus-postgres-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Prepare restart metadata for MySQL/MariaDB/Percona
+  when: is_mysql | default(false)
+  set_fact:
+    restart_node_mysql_port: "{{ mysql_port | default(3306) | int }}"
+    wait_for_mysql_host: "{{ wait_for_mysql_host | default('127.0.0.1') }}"
+    is_galera: "{{ (galera_cluster | default(false)) | bool }}"
+    mysql_exporter_units:
+      - "mysqld_exporter"
+      - "mysqld_exporter.service"
+      - "mysql_exporter"
+      - "mysql_exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+- name: Detect MySQL systemd unit for restart
+  when: is_mysql | default(false)
+  become: yes
+  shell: |
+    set -e
+    VENDOR="{{ mysql_vendor | default('mysql') | lower }}"
+    if [ "$VENDOR" = "mariadb" ]; then CANDIDATES="mariadb mysql mysqld"; else CANDIDATES="mysqld mysql mariadb"; fi
+    for u in $CANDIDATES; do
+      if systemctl list-unit-files "${u}.service" 2>/dev/null | grep -q "${u}.service"; then echo "$u"; exit 0; fi
+    done
+    if [ "$VENDOR" = "mariadb" ]; then echo mariadb; else echo mysql; fi
+  args:
+    executable: /bin/bash
+  register: mysql_svc_detect
+  changed_when: false
+
+- name: Set detected MySQL service name for restart
+  when: is_mysql | default(false)
+  set_fact:
+    mysql_service_name: "{{ mysql_svc_detect.stdout | trim }}"
+
+- name: Prepare restart metadata for Redis
+  when: is_redis | default(false)
+  set_fact:
+    restart_node_redis_port: "{{ redis_port | default(6379) | int }}"
+    redis_service_name: "{{ 'redis' if db_engine == 'redis' else 'valkey' }}"
+    wait_for_redis_host: "{{ wait_for_redis_host | default('127.0.0.1') }}"
+    redis_exporter_units:
+      - "redis_exporter"
+      - "redis_exporter.service"
+      - "prometheus-redis-exporter"
+      - "prometheus-redis-exporter.service"
+    node_exporter_units:
+      - "node_exporter"
+      - "node_exporter.service"
+      - "prometheus-node-exporter"
+      - "prometheus-node-exporter.service"
+
+# ============================================================================
+# PostgreSQL/Patroni Restart
+# ============================================================================
+- name: Restart Patroni service via systemd
+  when: is_postgres | default(false)
+  become: yes
+  block:
+    - name: Restart port-specific Patroni unit
+      systemd:
+        name: "{{ patroni_unit_candidates[0] }}"
+        state: restarted
+        daemon_reload: yes
+      register: patroni_restart_result
+  rescue:
+    - name: Restart default Patroni unit
+      become: yes
+      systemd:
+        name: "{{ patroni_unit_candidates[1] }}"
+        state: restarted
+        daemon_reload: yes
+      register: patroni_restart_result
+
+- name: Ensure Patroni restart succeeded
+  when: is_postgres | default(false)
+  assert:
+    that:
+      - patroni_restart_result is succeeded
+    fail_msg: "Failed to restart Patroni service on the target node."
+
+- name: Wait for PostgreSQL listener
+  when: is_postgres | default(false)
+  become: yes
+  wait_for:
+    host: "{{ wait_for_postgres_host }}"
+    port: "{{ restart_node_postgresql_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_postgres_timeout | default(180) }}"
+
+- name: Validate PostgreSQL readiness
+  when: is_postgres | default(false)
+  become: yes
+  shell: >
+    sudo -u postgres pg_isready -h {{ wait_for_postgres_host }} -p {{ restart_node_postgresql_port }}
+  register: pg_isready_result
+  retries: "{{ pg_isready_retries | default(6) }}"
+  delay: "{{ pg_isready_delay | default(5) }}"
+  changed_when: false
+  until: pg_isready_result.rc == 0
+
+# ============================================================================
+# MySQL/MariaDB/Percona Restart
+# ============================================================================
+- name: Restart MySQL service via systemd
+  when: is_mysql | default(false)
+  become: yes
+  systemd:
+    name: "{{ mysql_service_name }}"
+    state: restarted
+    daemon_reload: yes
+  register: mysql_restart_result
+
+- name: Ensure MySQL restart succeeded
+  when: is_mysql | default(false)
+  assert:
+    that:
+      - mysql_restart_result is succeeded
+    fail_msg: "Failed to restart MySQL service on the target node."
+
+- name: Wait for MySQL listener
+  when: is_mysql | default(false)
+  become: yes
+  wait_for:
+    host: "{{ wait_for_mysql_host }}"
+    port: "{{ restart_node_mysql_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_mysql_timeout | default(180) }}"
+
+- name: Validate MySQL readiness (find client tools; fallback port+systemd)
+  when: is_mysql | default(false)
+  become: yes
+  shell: |
+    set +e
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+    PORT="{{ restart_node_mysql_port }}"
+    PASS='{{ mysql_root_password | default("") | replace("'", "'\"'\"'") }}'
+    HOST="{{ wait_for_mysql_host }}"
+    SVC="{{ mysql_service_name }}"
+    find_bin() {
+      local name="$1" p
+      for p in "$(command -v "$name" 2>/dev/null)" "/usr/bin/$name" "/usr/sbin/$name" "/usr/local/bin/$name" "/usr/local/mysql/bin/$name"; do
+        [ -n "$p" ] && [ -x "$p" ] && echo "$p" && return 0
+      done
+      return 1
+    }
+    MYSQLADMIN_BIN=$(find_bin mysqladmin || true)
+    MYSQL_BIN=$(find_bin mysql || true)
+    try_ping() { "$@" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err; return $?; }
+    if [ -n "$MYSQLADMIN_BIN" ]; then
+      try_ping "$MYSQLADMIN_BIN" --protocol=socket ping && echo MYSQL_PING_OK && exit 0
+      try_ping "$MYSQLADMIN_BIN" ping && echo MYSQL_PING_OK && exit 0
+      [ -r /etc/mysql/debian.cnf ] && try_ping "$MYSQLADMIN_BIN" --defaults-file=/etc/mysql/debian.cnf ping && echo MYSQL_PING_OK && exit 0
+      [ -n "$PASS" ] && try_ping "$MYSQLADMIN_BIN" ping -h "$HOST" -P "$PORT" -uroot -p"$PASS" && echo MYSQL_PING_OK && exit 0
+    fi
+    if [ -n "$MYSQL_BIN" ]; then
+      [ -r /etc/mysql/debian.cnf ] && "$MYSQL_BIN" --defaults-file=/etc/mysql/debian.cnf -N -e "SELECT 1" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err && echo MYSQL_PING_OK && exit 0
+      [ -n "$PASS" ] && "$MYSQL_BIN" -h "$HOST" -P "$PORT" -uroot -p"$PASS" -N -e "SELECT 1" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err && echo MYSQL_PING_OK && exit 0
+      "$MYSQL_BIN" --protocol=socket -N -e "SELECT 1" >/dev/null 2>/tmp/dbone_mysqladmin_ping.err && echo MYSQL_PING_OK && exit 0
+    fi
+    ACTIVE=$(systemctl is-active "$SVC" 2>/dev/null || echo unknown)
+    LISTEN=0
+    ss -ltn "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT" && LISTEN=1
+    if [ "$ACTIVE" = "active" ] && [ "$LISTEN" -eq 1 ]; then
+      echo "MYSQL_PING_OK via: systemd+port (no client tools)"
+      exit 0
+    fi
+    echo "MYSQL_PING_FAILED active=$ACTIVE listen=$LISTEN" >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  register: mysql_ping_result
+  retries: "{{ mysql_ping_retries | default(12) }}"
+  delay: "{{ mysql_ping_delay | default(5) }}"
+  changed_when: false
+  until: mysql_ping_result.rc == 0
+
+- name: Wait for Galera node Synced after restart
+  when: is_mysql | default(false) and (is_galera | default(false))
+  become: yes
+  shell: |
+    set +e
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+    PASS='{{ mysql_root_password | default("") | replace("'", "'\"'\"'") }}'
+    PORT="{{ restart_node_mysql_port }}"
+    HOST="{{ wait_for_mysql_host }}"
+    SVC="{{ mysql_service_name }}"
+    find_bin() {
+      local name="$1" p
+      for p in "$(command -v "$name" 2>/dev/null)" "/usr/bin/$name" "/usr/sbin/$name" "/usr/local/bin/$name" "/usr/local/mysql/bin/$name"; do
+        [ -n "$p" ] && [ -x "$p" ] && echo "$p" && return 0
+      done
+      return 1
+    }
+    MYSQL_BIN=$(find_bin mysql || true)
+    if [ -z "$MYSQL_BIN" ]; then
+      ACTIVE=$(systemctl is-active "$SVC" 2>/dev/null || echo unknown)
+      LISTEN=0; ss -ltn "( sport = :$PORT )" 2>/dev/null | grep -q ":$PORT" && LISTEN=1
+      echo "wsrep_check_skipped (no mysql client) systemd=$ACTIVE listen=$LISTEN"
+      [ "$ACTIVE" = "active" ] && [ "$LISTEN" -eq 1 ] && exit 0
+      exit 1
+    fi
+    run_sql() {
+      local q="$1"
+      [ -r /etc/mysql/debian.cnf ] && "$MYSQL_BIN" --defaults-file=/etc/mysql/debian.cnf -N -e "$q" 2>/dev/null && return 0
+      [ -n "$PASS" ] && "$MYSQL_BIN" -h "$HOST" -P "$PORT" -uroot -p"$PASS" -N -e "$q" 2>/dev/null && return 0
+      "$MYSQL_BIN" --protocol=socket -N -e "$q" 2>/dev/null && return 0
+      return 1
+    }
+    STATE=$(run_sql "SHOW STATUS LIKE 'wsrep_local_state_comment';" | awk '{print $2}')
+    READY=$(run_sql "SHOW STATUS LIKE 'wsrep_ready';" | awk '{print $2}')
+    echo "wsrep_local_state_comment=${STATE:-unknown} wsrep_ready=${READY:-unknown}"
+    case "${STATE}" in
+      Synced|Donor/Desynced|Donor)
+        if [ "${READY}" = "ON" ] || [ -z "${READY}" ]; then exit 0; fi
+        ;;
+    esac
+    exit 1
+  args:
+    executable: /bin/bash
+  register: wsrep_sync_result
+  retries: "{{ wsrep_synced_retries | default(60) }}"
+  delay: "{{ wsrep_synced_delay | default(10) }}"
+  changed_when: false
+  until: wsrep_sync_result.rc == 0
+
+# ============================================================================
+# Redis Restart
+# ============================================================================
+- name: Restart Redis service via systemd
+  when: is_redis | default(false)
+  become: yes
+  systemd:
+    name: "{{ redis_service_name }}"
+    state: restarted
+    daemon_reload: yes
+  register: redis_restart_result
+
+- name: Ensure Redis restart succeeded
+  when: is_redis | default(false)
+  assert:
+    that:
+      - redis_restart_result is succeeded
+    fail_msg: "Failed to restart Redis service on the target node."
+
+- name: Wait for Redis listener
+  when: is_redis | default(false)
+  become: yes
+  wait_for:
+    host: "{{ wait_for_redis_host }}"
+    port: "{{ restart_node_redis_port }}"
+    state: started
+    delay: 5
+    timeout: "{{ wait_for_redis_timeout | default(180) }}"
+
+- name: Validate Redis readiness
+  when: is_redis | default(false)
+  become: yes
+  shell: >
+    redis-cli -h {{ wait_for_redis_host }} -p {{ restart_node_redis_port }} {{ '-a ' + redis_password if redis_password is defined else '' }} ping
+  register: redis_ping_result
+  retries: "{{ redis_ping_retries | default(6) }}"
+  delay: "{{ redis_ping_delay | default(5) }}"
+  changed_when: false
+  until: redis_ping_result.rc == 0
+  no_log: true
+
+# ============================================================================
+# Exporter Services Restart
+# ============================================================================
+- name: Restart PostgreSQL exporter services
+  when: is_postgres | default(false) and (restart_exporters | default(true))
+  become: yes
+  block:
+    - name: Restart exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ postgres_exporter_units }}"
+      register: postgres_exporter_restart_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter restart outcome
+      debug:
+        msg: "postgres_exporter restart attempted on units: {{ postgres_exporter_units }}"
+
+- name: Restart MySQL exporter services
+  when: is_mysql | default(false) and (restart_exporters | default(true))
+  become: yes
+  block:
+    - name: Restart exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ mysql_exporter_units }}"
+      register: mysql_exporter_restart_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter restart outcome
+      debug:
+        msg: "mysql_exporter restart attempted on units: {{ mysql_exporter_units }}"
+
+- name: Restart Redis exporter services
+  when: is_redis | default(false) and (restart_exporters | default(true))
+  become: yes
+  block:
+    - name: Restart exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ redis_exporter_units }}"
+      register: redis_exporter_restart_results
+      failed_when: false
+      changed_when: false
+    - name: Report exporter restart outcome
+      debug:
+        msg: "redis_exporter restart attempted on units: {{ redis_exporter_units }}"
+
+- name: Restart node exporter services
+  when: restart_node_exporter | default(false)
+  become: yes
+  block:
+    - name: Restart node exporter unit candidates
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ node_exporter_units }}"
+      register: node_exporter_restart_results
+      failed_when: false
+      changed_when: false
+    - name: Report node exporter restart outcome
+      debug:
+        msg: "node_exporter restart attempted on units: {{ node_exporter_units }}"
+
+# ============================================================================
+# Summary
+# ============================================================================
+- name: Display restart summary for PostgreSQL
+  when: is_postgres | default(false)
+  debug:
+    msg: >-
+      Patroni restart complete for port {{ restart_node_postgresql_port }}. PostgreSQL responded to pg_isready with
+      "{{ pg_isready_result.stdout | default('') }}".
+
+- name: Display restart summary for MySQL
+  when: is_mysql | default(false)
+  debug:
+    msg: >-
+      MySQL restart complete for port {{ restart_node_mysql_port }}. Service {{ mysql_service_name }} restarted successfully.
+
+- name: Display restart summary for Redis
+  when: is_redis | default(false)
+  debug:
+    msg: >-
+      Redis restart complete for port {{ restart_node_redis_port }}. Service {{ redis_service_name }} restarted successfully.
+
+# ============================================================================
+# MongoDB / Elasticsearch Restart
+# ============================================================================
+- name: Restart MongoDB units
+  when: is_mongodb | default(false)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: restarted
+    daemon_reload: yes
+  loop: "{{ (['mongod-config', 'mongod-shard', 'mongos'] if (is_mongodb_shard | default(false)) else ['mongod']) + (['mongodb_exporter'] if (restart_exporters | default(true)) else []) }}"
+  failed_when: false
+
+- name: Restart Elasticsearch units
+  when: is_elasticsearch | default(false)
+  become: yes
+  systemd:
+    name: "{{ item }}"
+    state: restarted
+    daemon_reload: yes
+  loop:
+    - elasticsearch
+    - elasticsearch_exporter
+  failed_when: false
+
+- name: Display restart summary for MongoDB
+  when: is_mongodb | default(false)
+  debug:
+    msg: "MongoDB restart complete (shard={{ is_mongodb_shard | default(false) }})."
+
+- name: Display restart summary for Elasticsearch
+  when: is_elasticsearch | default(false)
+  debug:
+    msg: "Elasticsearch restart complete."

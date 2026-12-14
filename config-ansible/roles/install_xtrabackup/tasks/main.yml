@@ -1,0 +1,142 @@
+---
+# Install Percona XtraBackup on Backend Server
+# This role installs Percona XtraBackup which is required for MySQL physical backups
+
+- name: Determine OS family
+  set_fact:
+    os_family: "{{ ansible_os_family | lower }}"
+
+- name: Detect package manager
+  become: yes
+  shell: |
+    if command -v apt-get &> /dev/null; then
+      echo "apt"
+    elif command -v dnf &> /dev/null; then
+      echo "dnf"
+    elif command -v yum &> /dev/null; then
+      echo "yum"
+    else
+      echo "unknown"
+    fi
+  register: pkg_manager
+  changed_when: false
+  failed_when: false
+
+- name: Check if XtraBackup is already installed
+  become: yes
+  command: which xtrabackup
+  register: xtrabackup_check
+  changed_when: false
+  failed_when: false
+
+- name: Install Percona XtraBackup (Debian/Ubuntu)
+  become: yes
+  block:
+    - name: Install prerequisites
+      apt:
+        name:
+          - wget
+          - gnupg2
+          - lsb-release
+        state: present
+        update_cache: yes
+
+    - name: Add Percona APT repository key
+      become: yes
+      shell: |
+        wget https://repo.percona.com/apt/percona-release_latest.generic_all.deb -O /tmp/percona-release.deb
+        dpkg -i /tmp/percona-release.deb || true
+        rm -f /tmp/percona-release.deb
+      args:
+        creates: /etc/apt/sources.list.d/percona-release.list
+      ignore_errors: yes
+
+    - name: Enable Percona tools repository
+      become: yes
+      shell: percona-release enable-only tools release
+      ignore_errors: yes
+
+    - name: Update apt cache
+      become: yes
+      apt:
+        update_cache: yes
+      ignore_errors: yes
+
+    - name: Install Percona XtraBackup 8.0
+      become: yes
+      apt:
+        name: percona-xtrabackup-80
+        state: present
+      when: ansible_distribution_major_version | int >= 20
+      ignore_errors: yes
+      register: xtrabackup_80_result
+
+    - name: Install Percona XtraBackup 2.4 (fallback)
+      become: yes
+      apt:
+        name: percona-xtrabackup-24
+        state: present
+      when: 
+        - ansible_distribution_major_version | int >= 20
+        - xtrabackup_80_result is defined
+        - xtrabackup_80_result.failed | default(false)
+      ignore_errors: yes
+
+    - name: Install Percona XtraBackup 2.4 (for older Ubuntu)
+      become: yes
+      apt:
+        name: percona-xtrabackup-24
+        state: present
+      when: ansible_distribution_major_version | int < 20
+      ignore_errors: yes
+
+  when:
+    - pkg_manager.stdout == "apt"
+    - xtrabackup_check.rc != 0
+
+- name: Install Percona XtraBackup (RHEL/CentOS/Rocky)
+  become: yes
+  block:
+    - name: Install Percona repository
+      become: yes
+      yum:
+        name: https://repo.percona.com/yum/percona-release-latest.noarch.rpm
+        state: present
+      ignore_errors: yes
+
+    - name: Enable Percona repository
+      become: yes
+      shell: percona-release enable-only tools release
+      ignore_errors: yes
+
+    - name: Install Percona XtraBackup
+      become: yes
+      yum:
+        name: percona-xtrabackup-80
+        state: present
+      ignore_errors: yes
+
+  when:
+    - pkg_manager.stdout in ["yum", "dnf"]
+    - xtrabackup_check.rc != 0
+
+- name: Verify XtraBackup installation
+  become: yes
+  command: xtrabackup --version
+  register: xtrabackup_version
+  changed_when: false
+  failed_when: false
+
+- name: Display XtraBackup version
+  debug:
+    msg: "Percona XtraBackup installed: {{ xtrabackup_version.stdout | default('Not found') }}"
+
+- name: Ensure XtraBackup is in PATH
+  become: yes
+  lineinfile:
+    path: /etc/environment
+    regexp: '^PATH='
+    line: 'PATH="/usr/bin:/usr/local/bin:/opt/percona/bin:$PATH"'
+    state: present
+  when: xtrabackup_version.rc == 0
+

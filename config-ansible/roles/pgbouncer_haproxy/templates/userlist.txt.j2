@@ -1,0 +1,50 @@
+# PgBouncer userlist - automatically generated
+# Format: "username" "password"
+
+{% if db_user is defined and db_password is defined %}
+"{{ db_user }}" "{{ db_password }}"
+{% endif %}
+
+{% if replication_user is defined and replication_password is defined %}
+"{{ replication_user }}" "{{ replication_password }}"
+{% endif %}
+
+{% if pgbouncer_userlist is defined and pgbouncer_userlist is iterable %}
+{% for user in pgbouncer_userlist %}
+{% if user.username is defined and user.password is defined %}
+"{{ user.username }}" "{{ user.password }}"
+{% endif %}
+{% endfor %}
+{% endif %}
+
+# Default postgres user if no specific credentials provided
+{% if db_user is not defined %}
+"postgres" "{{ db_password | default('postgres') }}"
+{% endif %}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,285 @@
+---
+# MongoDB Replica Set - Install and configure mongod on each node.
+# Replica set is initialized from control-plane (provision_mongodb) on primary only.
+
+- name: Ensure /opt/tmp exists
+  become: yes
+  file:
+    path: /opt/tmp
+    state: directory
+    mode: '1777'
+  failed_when: false
+
+- name: Display MongoDB Replica Set configuration
+  debug:
+    msg: |
+      MongoDB Replica Set:
+        Version: {{ mongodb_version }}
+        Port: {{ mongodb_port }}
+        ReplSetName: {{ mongodb_repl_set_name }}
+        Init: {{ mongodb_replicaset_do_init }}
+        Members: {{ mongodb_replicaset_members | default([]) }}
+
+# Remove leftover ClickHouse exporter so this node is MongoDB-only (e.g. node reused after ClickHouse cluster delete)
+- name: Stop clickhouse_exporter if present (MongoDB node should not run it)
+  become: yes
+  systemd:
+    name: clickhouse_exporter
+    state: stopped
+    enabled: no
+  ignore_errors: yes
+
+- name: Remove clickhouse_exporter binary if present
+  become: yes
+  file:
+    path: "{{ clickhouse_exporter_binary_path | default('/usr/local/bin/clickhouse_exporter') }}"
+    state: absent
+  ignore_errors: yes
+
+- name: Remove clickhouse_exporter systemd unit if present
+  become: yes
+  file:
+    path: /etc/systemd/system/clickhouse_exporter.service
+    state: absent
+  ignore_errors: yes
+
+# Repo and GPG key URLs require full version (7.0, 6.0); normalize if only major (7 -> 7.0)
+- name: Set MongoDB repo version for GPG and apt/yum
+  set_fact:
+    mongodb_repo_version: "{{ mongodb_version if ('.' in mongodb_version) else (mongodb_version + '.0') }}"
+
+- name: Normalize MongoDB port
+  set_fact:
+    mongodb_port_effective: "{{ (mongodb_port | default(27017)) | int }}"
+
+# Install node_exporter (optional, for consistency with other DB roles)
+- name: Install Prometheus node_exporter
+  include_role:
+    name: prometheus_exporters
+  vars:
+    prometheus_exporter_install_node: true
+    prometheus_exporter_install_redis: false
+    prometheus_exporter_install_postgres: false
+    prometheus_exporter_install_method: "auto"
+    node_exporter_port: 9100
+  when: prometheus_exporter_install_node | default(true) | bool
+
+# MongoDB repository and install - Debian/Ubuntu (jammy repo; noble has no Release file)
+- name: Detect Debian/Ubuntu for APT (works even when gather_facts is false)
+  stat:
+    path: /etc/debian_version
+  register: _mongodb_debian_check
+
+- name: Set MongoDB APT flag
+  set_fact:
+    _mongodb_use_apt: "{{ _mongodb_debian_check.stat.exists | default(false) }}"
+
+- name: Install gnupg and curl
+  become: yes
+  apt:
+    name: [gnupg, curl]
+    state: present
+  when: _mongodb_use_apt | default(false)
+
+- name: Add MongoDB GPG key
+  become: yes
+  ansible.builtin.apt_key:
+    url: "https://www.mongodb.org/static/pgp/server-{{ mongodb_repo_version }}.asc"
+    keyring: "/usr/share/keyrings/mongodb-server-{{ mongodb_repo_version }}.gpg"
+    state: present
+  when: _mongodb_use_apt | default(false)
+
+- name: Remove all MongoDB repo sources (noble and any wrong entry)
+  become: yes
+  ansible.builtin.shell: |
+    rm -f /etc/apt/sources.list.d/mongodb*.list /etc/apt/sources.list.d/mongodb*.list.save 2>/dev/null || true
+    sed -i.bak '/repo\.mongodb\.org/d' /etc/apt/sources.list 2>/dev/null || true
+  changed_when: true
+  when: _mongodb_use_apt | default(false)
+
+- name: Write MongoDB repo (jammy only)
+  become: yes
+  copy:
+    dest: "/etc/apt/sources.list.d/mongodb-org-{{ mongodb_repo_version }}.list"
+    content: "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-{{ mongodb_repo_version }}.gpg ] https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/{{ mongodb_repo_version }} multiverse\n"
+    mode: '0644'
+  when: _mongodb_use_apt | default(false)
+
+- name: Update apt cache after adding MongoDB repo
+  become: yes
+  apt:
+    update_cache: yes
+    cache_valid_time: 0
+  when: _mongodb_use_apt | default(false)
+
+- name: Remove conflicting Ubuntu mongodb package
+  become: yes
+  apt:
+    name: mongodb
+    state: absent
+  failed_when: false
+  when: _mongodb_use_apt | default(false)
+
+- name: Resolve the selected MongoDB version
+  ansible.builtin.include_tasks: ../../vendor_version/tasks/resolve.yml
+  vars:
+    pin_package: mongodb-org
+    pin_version: "{{ mongodb_repo_version }}"
+    pin_repo_marker: repo.mongodb.org
+  when: _mongodb_use_apt | default(false)
+
+- name: Install the selected MongoDB version
+  become: yes
+  apt:
+    name: "mongodb-org={{ vendor_package_version }}"
+    state: present
+  when: _mongodb_use_apt | default(false)
+
+# RedHat/CentOS (optional)
+- name: Add MongoDB repo (RedHat)
+  become: yes
+  yum_repository:
+    name: mongodb-org-{{ mongodb_repo_version }}
+    description: MongoDB {{ mongodb_repo_version }} Repository
+    baseurl: "https://repo.mongodb.org/yum/redhat/{{ ansible_distribution_major_version }}/mongodb-org/{{ mongodb_repo_version }}/x86_64/"
+    gpgcheck: yes
+    gpgkey: https://www.mongodb.org/static/pgp/server-{{ mongodb_repo_version }}.asc
+    enabled: yes
+  when: ansible_os_family == "RedHat"
+
+- name: Install MongoDB (RedHat)
+  become: yes
+  yum:
+    name: mongodb-org
+    state: present
+  when: ansible_os_family == "RedHat"
+
+# Directories
+- name: Create MongoDB data directory
+  become: yes
+  file:
+    path: "{{ mongodb_data_dir }}"
+    state: directory
+    owner: mongodb
+    group: mongodb
+    mode: '0755'
+
+- name: Create MongoDB log directory
+  become: yes
+  file:
+    path: "{{ mongodb_log_dir }}"
+    state: directory
+    owner: mongodb
+    group: mongodb
+    mode: '0755'
+
+- name: Size WiredTiger cache from free RAM on this node
+  ansible.builtin.include_tasks: memory.yml
+
+# Deploy config
+- name: Deploy mongod.conf
+  become: yes
+  template:
+    src: mongod.conf.j2
+    dest: "{{ mongodb_conf_path | default('/etc/mongod.conf') }}"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart MongoDB
+
+- name: Flush handlers
+  meta: flush_handlers
+
+- name: Enable and start MongoDB
+  become: yes
+  systemd:
+    name: mongod
+    state: started
+    enabled: yes
+    daemon_reload: yes
+
+- name: Restart mongod to ensure config is loaded
+  become: yes
+  systemd:
+    name: mongod
+    state: restarted
+
+- name: Allow MongoDB time to bind to port
+  pause:
+    seconds: 15
+
+- name: Wait for MongoDB to listen
+  block:
+    - name: Wait for MongoDB port
+      become: yes
+      wait_for:
+        port: "{{ mongodb_port_effective }}"
+        host: 127.0.0.1
+        delay: 5
+        timeout: 120
+  rescue:
+    - name: Show mongod status when port wait fails
+      become: yes
+      command: systemctl status mongod
+      register: _mongod_status
+      changed_when: false
+      ignore_errors: true
+
+    - name: Display mongod status
+      debug:
+        var: _mongod_status.stdout_lines
+
+    - name: Show last mongod journal logs
+      become: yes
+      command: journalctl -u mongod --no-pager -n 60
+      register: _mongod_journal
+      changed_when: false
+      ignore_errors: true
+
+    - name: Display mongod journal
+      debug:
+        var: _mongod_journal.stdout_lines
+
+    - name: Fail with clear message
+      fail:
+        msg: "MongoDB did not listen on 127.0.0.1:{{ mongodb_port_effective }} within 120s. Check mongod config ({{ mongodb_conf_path | default('/etc/mongod.conf') }}), data dir {{ mongodb_data_dir }}, and logs above."
+
+# Install mongodb_exporter for Prometheus (optional)
+- name: Install and run mongodb_exporter
+  include_tasks: mongodb_exporter.yml
+  when: mongodb_exporter_install | default(true) | bool
+
+# Initialize replica set (run only on primary, when mongodb_replicaset_do_init is true)
+- name: Build replica set members list for rs.initiate
+  set_fact:
+    rs_members: "{{ rs_members_built }}"
+  vars:
+    rs_members_built: "{% set ns = namespace(out=[]) %}{% for h in (mongodb_replicaset_members | default([])) %}{% set _ = ns.out.append({'_id': loop.index0, 'host': h}) %}{% endfor %}{{ ns.out }}"
+  when: mongodb_replicaset_do_init | bool and (mongodb_replicaset_members | default([]) | length > 0)
+
+- name: Initialize replica set (primary only)
+  become: yes
+  shell: |
+    mongosh --port {{ mongodb_port_effective }} --eval 'rs.initiate({{ rs_config | to_json }})'
+  register: rs_init
+  changed_when: "'already initialized' not in (rs_init.stderr | default('')) and rs_init.rc == 0"
+  failed_when: rs_init.rc != 0 and 'already initialized' not in (rs_init.stderr | default(''))
+  vars:
+    rs_config:
+      _id: "{{ mongodb_repl_set_name }}"
+      members: "{{ rs_members }}"
+  when: mongodb_replicaset_do_init | bool and (mongodb_replicaset_members | default([]) | length > 0)
+
+- name: Wait for primary election after init
+  become: yes
+  pause:
+    seconds: 10
+  when: mongodb_replicaset_do_init | bool
+
+- name: MongoDB Replica Set node setup completed
+  debug:
+    msg: |
+      MongoDB replica set node configured.
+      Port: {{ mongodb_port_effective }}
+      ReplSetName: {{ mongodb_repl_set_name }}
+      Init: {{ mongodb_replicaset_do_init | default(false) }}

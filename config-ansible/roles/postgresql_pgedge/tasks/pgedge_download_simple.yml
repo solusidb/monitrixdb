@@ -1,0 +1,12 @@
+---
+# Strategy 4: Simple single source. No fallback. Use for testing/development only.
+
+- name: Download pgedge installer (simple, single source)
+  get_url:
+    url: "{{ pgedge_install_script_url }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+    timeout: 120
+  become: yes
+  retries: 3
+  delay: 10

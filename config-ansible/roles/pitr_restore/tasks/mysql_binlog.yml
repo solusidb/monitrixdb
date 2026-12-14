@@ -1,0 +1,106 @@
+---
+# Apply archived MySQL binlogs up to a stop datetime after a base restore.
+# Expects:
+#   recovery_target.recovery_target_time — ISO timestamp (required for time restore)
+#   storage_path — local binlog archive (default /var/lib/mysql/binlog_archive)
+#   mysql_base_restored — when true, skip base restore hint (caller already restored)
+#   mysql_datadir — default /var/lib/mysql
+
+- name: Display MySQL binlog PITR restore
+  debug:
+    msg: |
+      MySQL binlog PITR:
+        Target: {{ recovery_target | default({}) }}
+        Archive: {{ storage_path | default('/var/lib/mysql/binlog_archive') }}
+
+- name: Require target time for MySQL PITR
+  fail:
+    msg: "MySQL binlog PITR requires recovery_target.recovery_target_time (ISO datetime)."
+  when: >
+    recovery_target is not defined
+    or recovery_target.recovery_target_time is not defined
+    or not recovery_target.recovery_target_time
+
+- name: Set MySQL restore facts
+  set_fact:
+    mysql_binlog_archive: "{{ storage_path | default('/var/lib/mysql/binlog_archive') }}"
+    mysql_stop_datetime: "{{ recovery_target.recovery_target_time }}"
+    mysql_datadir: "{{ mysql_datadir | default('/var/lib/mysql') }}"
+
+- name: Detect MySQL service name
+  become: yes
+  shell: |
+    if systemctl list-unit-files | grep -q '^mysqld\.service'; then echo mysqld
+    elif systemctl list-unit-files | grep -q '^mysql\.service'; then echo mysql
+    elif systemctl list-unit-files | grep -q '^mariadb\.service'; then echo mariadb
+    else echo mysql
+    fi
+  register: mysql_svc
+  changed_when: false
+
+- name: Ensure MySQL is running for binlog apply (SQL mode)
+  become: yes
+  systemd:
+    name: "{{ mysql_svc.stdout }}"
+    state: started
+  ignore_errors: yes
+
+- name: Locate archived binlogs
+  become: yes
+  shell: |
+    ARCHIVE="{{ mysql_binlog_archive }}"
+    if [ ! -d "$ARCHIVE" ]; then
+      echo "NO_ARCHIVE"
+      exit 0
+    fi
+    ls -1 "$ARCHIVE"/mysql-bin.[0-9]* "$ARCHIVE"/binlog.[0-9]* 2>/dev/null | sort || true
+  register: archived_binlogs
+  changed_when: false
+
+- name: Fail if no archived binlogs
+  fail:
+    msg: >
+      No binlogs found in {{ mysql_binlog_archive }}.
+      Enable PITR (binlog archive) and take a full backup before the target time,
+      then re-run after restoring the base backup.
+  when: >
+    archived_binlogs.stdout is defined
+    and (archived_binlogs.stdout | trim == '' or archived_binlogs.stdout | trim == 'NO_ARCHIVE')
+
+- name: Apply binlogs with mysqlbinlog --stop-datetime
+  become: yes
+  shell: |
+    set -euo pipefail
+    STOP="{{ mysql_stop_datetime }}"
+    # Normalize ISO Z to MySQL datetime if needed
+    STOP_FMT=$(echo "$STOP" | sed 's/T/ /; s/Z$//; s/\+.*$//')
+    FILES=$(ls -1 {{ mysql_binlog_archive }}/mysql-bin.[0-9]* {{ mysql_binlog_archive }}/binlog.[0-9]* 2>/dev/null | sort)
+    if [ -z "$FILES" ]; then
+      echo "No binlog files" >&2
+      exit 1
+    fi
+    # Pipe SQL into mysql; skip GTID_PURGED errors best-effort
+    mysqlbinlog --stop-datetime="$STOP_FMT" $FILES \
+      | mysql --force 2>/tmp/dbone_mysql_pitr.err || {
+          # Allow partial apply if stop-datetime reached
+          if grep -qiE 'stop|datetime|end of log' /tmp/dbone_mysql_pitr.err; then
+            echo "Binlog apply stopped at target datetime"
+            exit 0
+          fi
+          cat /tmp/dbone_mysql_pitr.err >&2
+          exit 1
+        }
+    echo "Binlog PITR apply completed to $STOP_FMT"
+  register: binlog_apply
+  args:
+    executable: /bin/bash
+
+- name: Display binlog apply result
+  debug:
+    msg: "{{ binlog_apply.stdout | default('') }}"
+
+- name: MySQL binlog PITR completed
+  debug:
+    msg: >
+      Applied archived binlogs up to {{ mysql_stop_datetime }}.
+      For Galera clusters, bootstrap this donor and let others SST.

@@ -1,0 +1,36 @@
+---
+# MongoDB sharded cluster (compact / full layouts)
+# Compact (lab, 3 nodes): CSRS :27019 + shard RS :27018 on same hosts; mongos :27017 on first N.
+mongodb_version: "7.0"
+mongodb_bind_ip: "0.0.0.0"
+
+mongodb_shard_config_port: 27019
+mongodb_shard_shard_port: 27018
+mongodb_shard_mongos_port: 27017
+
+mongodb_shard_config_repl_set: "cfgRS"
+mongodb_shard_shard_repl_set: "shard0"
+
+mongodb_shard_config_members: []   # ["ip:27019", ...]
+mongodb_shard_shard_members: []    # ["ip:27018", ...]
+mongodb_shard_mongos_hosts: []     # ["ip", ...]
+
+# Per-host component flags (set by provisioner / inventory host_vars)
+mongodb_shard_run_config: false
+mongodb_shard_run_shard: false
+mongodb_shard_run_mongos: false
+
+# Init steps (run only on designated primary host)
+mongodb_shard_do_init_config: false
+mongodb_shard_do_init_shard: false
+mongodb_shard_do_add_shard: false
+
+mongodb_data_root: "/var/lib/mongodb"
+mongodb_log_dir: "/var/log/mongodb"
+
+mongodb_exporter_install: true
+mongodb_exporter_version: "0.49.0"
+mongodb_exporter_binary_path: /usr/local/bin/mongodb_exporter
+mongodb_exporter_port: 9216
+mongodb_exporter_listen_address: "0.0.0.0"
+prometheus_exporter_install_node: true

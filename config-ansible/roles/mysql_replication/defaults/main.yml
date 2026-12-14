@@ -1,0 +1,58 @@
+---
+# MySQL Replication Role Defaults
+
+# MySQL/MariaDB Configuration
+mysql_version: "8.0"
+mysql_vendor: "mysql"  # mysql, mariadb, percona
+mysql_port: 3306
+mysql_data_directory: "/var/lib/mysql"
+mysql_log_directory: "/var/log/mysql"
+mysql_socket: "/var/run/mysqld/mysqld.sock"
+
+# Database Credentials
+mysql_root_password: "root"
+mysql_replication_user: "replicator"
+mysql_replication_password: "{{ mysql_root_password }}"
+mysql_exporter_password: "exporter_password"  # Password for mysqld_exporter user
+
+# Replication Configuration
+mysql_server_id: 1
+mysql_binlog_format: "ROW"
+mysql_log_bin: "/var/log/mysql/mysql-bin"
+mysql_relay_log: "/var/log/mysql/mysql-relay-bin"
+mysql_read_only: false
+
+# Primary/Replica Configuration
+mysql_role: "primary"  # primary or replica
+mysql_primary_host: ""
+mysql_primary_port: 3306
+
+# Performance Tuning
+# "1G" means calculate from free RAM on the node. Set any other value to keep it.
+mysql_innodb_buffer_pool_size: "1G"
+mysql_max_connections: 200
+mysql_query_cache_size: "0"  # Disabled in MySQL 8.0+
+
+# Binary Logging (required for replication)
+mysql_expire_logs_days: 7
+mysql_max_binlog_size: "100M"
+mysql_gtid_enabled: false  # Enable GTID for MySQL < 8.0 (MySQL 8.0+ has GTID enabled by default)
+
+# Network Configuration
+mysql_bind_address: "0.0.0.0"
+# Backend server IP(s) to grant monitoring/advisor/management users (avoids "unauthenticated" connection attempts)
+# Set via mysql_backend_server_ips or mysql_monitoring_backend_ip; control-plane passes list of backend IPs from payload or BACKEND_SERVER_IP env
+mysql_backend_server_ips: []
+
+# Character Set
+mysql_character_set_server: "utf8mb4"
+mysql_collation_server: "utf8mb4_unicode_ci"
+
+# Installation Options
+mysql_use_vendor_repos: true
+mysql_install_software: true
+force_clean_install: false
+
+# SSH Configuration
+ssh_config: {}
+

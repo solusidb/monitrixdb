@@ -1,0 +1,13 @@
+[Unit]
+Description=MongoDB mongos Router (dbOne)
+After=network.target mongod-config.service
+
+[Service]
+User=mongodb
+Group=mongodb
+ExecStart=/usr/bin/mongos --config /etc/mongos.conf
+Restart=always
+LimitNOFILE=64000
+
+[Install]
+WantedBy=multi-user.target

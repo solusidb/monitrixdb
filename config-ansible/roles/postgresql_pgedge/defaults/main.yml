@@ -1,0 +1,86 @@
+---
+# PostgreSQL pgedge Master-Master Role Defaults
+#
+# Supported OS (tested / compatible): Debian, Ubuntu (apt); RHEL, CentOS, Rocky, Fedora (dnf/yum);
+# openSUSE, SLES (zypper). All use systemd by default; service "pgedge" is installed when systemd is present.
+
+# PostgreSQL version
+postgresql_version: "16"
+
+# "calculate" means size from free RAM on the node (about 20% safe RAM, max 8GB).
+postgresql_shared_buffers: "calculate"
+postgresql_effective_cache_size: "1GB"
+postgresql_maintenance_work_mem: "64MB"
+
+# PostgreSQL port
+postgresql_port: 5432
+
+# Data directory
+data_directory: "/var/lib/postgresql/{{ postgresql_version }}/main"
+
+# pgedge installation directory
+pgedge_home: "/opt/pgedge"
+
+# --- Installer download: multiple strategies ---
+# Strategy: robust (default) | smart | proxy | simple
+#   robust: try S3 → alternate URL → CDN → local cache; good for production.
+#   smart:  test latency to all mirrors, use fastest; multi-region.
+#   proxy:  proxy + offline support; corporate/air-gapped.
+#   simple: single URL, no fallback; testing only.
+pgedge_download_strategy: "robust"
+
+# Primary URL (used by simple; first in robust list)
+pgedge_repo_base_url: "https://pgedge-download.s3.amazonaws.com/REPO"
+pgedge_install_script_url: "{{ pgedge_repo_base_url | trim('/') }}/install.py"
+
+# Robust fallback: list of URLs tried in order (S3, official downloads, CDN)
+pgedge_install_urls_robust:
+  - "https://pgedge-download.s3.amazonaws.com/REPO/install.py"
+  - "https://downloads.pgedge.com/platform/repos/download/install.py"
+  # Optional: add GitHub raw or internal CDN, e.g.:
+  # - "https://your-cdn.example.com/pgedge/install.py"
+
+# Smart selection: mirrors tested for latency (region endpoints + CDN)
+pgedge_install_mirrors_smart:
+  - name: "AWS S3 US East"
+    url: "https://pgedge-download.s3.amazonaws.com/REPO/install.py"
+  - name: "AWS S3 Asia Pacific"
+    url: "https://pgedge-download.s3.ap-southeast-1.amazonaws.com/REPO/install.py"
+  - name: "AWS S3 Europe"
+    url: "https://pgedge-download.s3.eu-west-1.amazonaws.com/REPO/install.py"
+  - name: "pgEdge downloads"
+    url: "https://downloads.pgedge.com/platform/repos/download/install.py"
+
+# Local cache: path relative to playbook_dir (e.g. files/pgedge_install.py)
+# Full path in tasks: "{{ playbook_dir }}/{{ pgedge_install_local_path }}"
+# Prepare: curl -o config-ansible/files/pgedge_install.py https://pgedge-download.s3.amazonaws.com/REPO/install.py
+pgedge_install_local_path: "files/pgedge_install.py"
+
+# Proxy (for strategy=proxy): set in env or group_vars, e.g. http_proxy, https_proxy, no_proxy
+# Offline: -e "pgedge_offline_mode=true" and put install.py in files/
+pgedge_offline_mode: false
+
+# pgedge version
+pgedge_version: "latest"
+
+# Cluster name for pgedge
+pgedge_cluster_name: "{{ cluster_name }}"
+
+# Master nodes (all nodes in master-master setup)
+pgedge_master_nodes: "{{ primary_nodes + replica_nodes }}"
+
+# Replication user
+replication_user: "replicator"
+replication_password: "{{ replication_password }}"
+
+# PostgreSQL superuser
+postgres_user: "postgres"
+postgres_password: "{{ postgres_password }}"
+
+# Enable SSL
+enable_ssl: false
+
+# Use vendor repositories
+use_vendor_repos: true
+
+

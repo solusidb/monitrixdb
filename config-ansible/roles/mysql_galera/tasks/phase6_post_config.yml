@@ -1,0 +1,8 @@
+---
+# FASE 6: POST-CONFIGURATION (Optional - Parallel - All Nodes)
+# This phase sets up monitoring and optional configurations
+
+- name: "[FASE 6] Setup monitoring (optional)"
+  debug:
+    msg: "Post-configuration phase - monitoring setup can be added here"
+  when: false  # Disabled by default, enable if needed

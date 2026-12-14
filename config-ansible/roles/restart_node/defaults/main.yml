@@ -1,0 +1,19 @@
+---
+# PostgreSQL/Patroni defaults
+wait_for_postgres_timeout: 180
+pg_isready_retries: 6
+pg_isready_delay: 5
+
+# MySQL defaults
+wait_for_mysql_timeout: 180
+mysql_ping_retries: 6
+mysql_ping_delay: 5
+
+# Redis defaults
+wait_for_redis_timeout: 180
+redis_ping_retries: 6
+redis_ping_delay: 5
+
+# Common defaults
+restart_exporters: true
+restart_node_exporter: false

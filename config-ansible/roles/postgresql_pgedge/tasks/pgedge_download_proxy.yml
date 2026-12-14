@@ -1,0 +1,69 @@
+---
+# Strategy 3: Proxy and offline support. Uses env proxy vars; falls back to local cache.
+# Use: pgedge_download_strategy: proxy
+# Set http_proxy, https_proxy, no_proxy in env or group_vars. Offline: -e "pgedge_offline_mode=true"
+# Local cache: put install.py in playbook files/ (no delegate_to to avoid SSH to localhost).
+
+- name: Copy pgedge installer from local cache (offline mode)
+  copy:
+    src: "{{ playbook_dir }}/{{ pgedge_install_local_path }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+  become: yes
+  register: pgedge_proxy_offline_copy
+  failed_when: false
+  when: pgedge_offline_mode | default(false)
+
+- name: Fail when offline mode but local cache copy failed
+  fail:
+    msg: "pgedge_offline_mode=true but local cache not found. Put install.py in playbook {{ pgedge_install_local_path }} (e.g. {{ playbook_dir }}/{{ pgedge_install_local_path }})."
+  when:
+    - pgedge_offline_mode | default(false)
+    - pgedge_proxy_offline_copy is failed
+
+- name: Try to download pgedge installer (with proxy from env)
+  get_url:
+    url: "{{ pgedge_install_script_url }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+    timeout: 120
+  become: yes
+  register: pgedge_proxy_download
+  failed_when: false
+  when: not (pgedge_offline_mode | default(false))
+
+- name: Try alternate URL when primary failed (proxy strategy)
+  get_url:
+    url: "https://downloads.pgedge.com/platform/repos/download/install.py"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+    timeout: 120
+  become: yes
+  register: pgedge_proxy_download2
+  failed_when: false
+  when:
+    - not (pgedge_offline_mode | default(false))
+    - pgedge_proxy_download is failed
+
+- name: Copy from local cache when download failed (proxy fallback)
+  copy:
+    src: "{{ playbook_dir }}/{{ pgedge_install_local_path }}"
+    dest: /tmp/pgedge_install.py
+    mode: '0644'
+  become: yes
+  register: pgedge_proxy_cache_copy
+  failed_when: false
+  when:
+    - not (pgedge_offline_mode | default(false))
+    - pgedge_proxy_download is failed
+    - pgedge_proxy_download2 is failed
+
+- name: Ensure installer present (proxy strategy)
+  stat:
+    path: /tmp/pgedge_install.py
+  register: pgedge_proxy_install_present
+
+- name: Fail if no installer (proxy strategy)
+  fail:
+    msg: "pgedge installer unavailable (download failed and no local cache at {{ playbook_dir }}/{{ pgedge_install_local_path }}). Set proxy via http_proxy/https_proxy or use pgedge_offline_mode=true with local file."
+  when: not pgedge_proxy_install_present.stat.exists
