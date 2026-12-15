@@ -22,12 +22,18 @@ All copies of the Software, and any substantial portion of derivative works
 or public distributions, must retain clear attribution to **SolusiDB**,
 including at least:
 
-  - the copyright notice above; and
+  - the copyright notice above;
+  - the LICENSE and NOTICE files (unmodified in substance); and
   - a visible credit such as: "MonitrixDB — a SolusiDB project"
-    (for example in README, About UI, or equivalent documentation).
+    (for example in README, About / footer UI, or equivalent documentation).
 
 You may not remove or obscure SolusiDB branding or attribution from the
 Software without prior written permission from SolusiDB.
+
+Renaming the product UI or replacing logos in a fork does **not** remove
+these obligations. A derivative may use a different product name and visual
+identity for non-commercial purposes only if SolusiDB attribution remains
+clear and prominent (see also section 4).
 
 3. Commercial use (not granted)
 -------------------------------
@@ -36,12 +42,20 @@ limitation: selling the Software; offering it as a paid hosted/managed
 service; embedding it in a commercial product; or using it to operate a
 production service for paying customers.
 
+Rebranding (new name/logo) does **not** create a commercial-use right.
+Commercial use of the Software or any derivative still requires a separate
+commercial agreement with SolusiDB.
+
 For commercial licensing, contact SolusiDB.
 
 4. No trademark license
 -----------------------
 This license does not grant permission to use the names, logos, or trademarks
 of SolusiDB or MonitrixDB except as required for attribution in section 2.
+
+You may not present a fork or derivative as an official SolusiDB or
+MonitrixDB product, or use those marks in a way that is likely to cause
+confusion about origin or endorsement.
 
 5. Warranty disclaimer
 ----------------------
