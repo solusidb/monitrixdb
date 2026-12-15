@@ -26,7 +26,7 @@ control-plane/.env
 control-plane/var/
 frontend/.env.local
 
-# Demo lab SSH private keys
+# Local SSH private keys for Celery (do not commit)
 docker/ssh/id_rsa
 docker/ssh/id_rsa.pub
 docker/ssh/id_ed25519

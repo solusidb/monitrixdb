@@ -3280,16 +3280,9 @@ export function CreateClusterForm() {
                   SSH Configuration
                 </h2>
                 <p className="text-sm text-gray-600 dark:text-neutral-400">
-                  Configure SSH access and deployment options for your servers
+                  Configure SSH access and deployment options for your servers.
+                  Mount your private key under <code>docker/ssh/</code> (see README) so Celery can reach the hosts.
                 </p>
-                <div className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900/40 dark:bg-emerald-950/30 dark:text-emerald-200">
-                  <strong className="block mb-1">Demo lab nodes (optional)</strong>
-                  Hosts: <code>10.88.0.11</code>–<code>10.88.0.16</code> · user <code>ubuntu</code> ·
-                  key path inside Celery: <code>/root/.ssh/id_ed25519</code>
-                  <span className="block mt-1 text-emerald-800/80 dark:text-emerald-300/80">
-                    Sudo is passwordless on the target hosts.
-                  </span>
-                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -4523,10 +4516,10 @@ export function CreateClusterForm() {
                     ? 'Configure primary and replica nodes for your TimescaleDB cluster'
                     : 'Configure primary and replica nodes for your PostgreSQL cluster'}
                 </p>
-                <div className="mt-2 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900/40 dark:bg-emerald-950/30 dark:text-emerald-200">
-                  <strong>Node IPs:</strong> fill primary with the target host address
-                  {isPgStandalone ? ' (exactly one node).' : ' (and replicas from 10.88.0.12–16 if needed).'}
-                  {' '}SSH user <code>ubuntu</code>, key <code>/root/.ssh/id_ed25519</code>.
+                <div className="mt-2 rounded-md border border-gray-200 bg-gray-50 p-3 text-xs text-gray-700 dark:border-neutral-700 dark:bg-neutral-900/40 dark:text-neutral-300">
+                  <strong>Node IPs:</strong> enter reachable host addresses for this cluster
+                  {isPgStandalone ? ' (exactly one node for standalone).' : ' (primary plus any replicas).'}
+                  {' '}Use the SSH user and key path configured in the previous step.
                 </div>
                 {isPgStandalone && (
                   <div className="mt-2 rounded-md bg-blue-50 p-3 text-xs text-blue-800 dark:bg-blue-900/30 dark:text-blue-400">
