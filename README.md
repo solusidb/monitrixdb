@@ -32,6 +32,8 @@ It manages database fleets on your own VMs (on‑prem or cloud) through a web UI
 10. [Day‑2 operations](#day-2-operations)
 11. [Troubleshooting](#troubleshooting)
 12. [Security notes](#security-notes)
+13. [Why this repository is public](#why-this-repository-is-public)
+14. [License](#license)
 
 ---
 
@@ -337,6 +339,10 @@ docker compose --env-file .env.docker restart api
 
 ---
 
+## Why this repository is public
+
+MonitrixDB is published so operators can **evaluate** a self-hosted DBaaS/MSP control plane openly, learn from the implementation, and contribute improvements under the SolusiDB non-commercial terms. Commercial hosting or resale remains separately licensed.
+
 ## License
 
 MonitrixDB is released under the **SolusiDB Non-Commercial License** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
@@ -344,7 +350,10 @@ MonitrixDB is released under the **SolusiDB Non-Commercial License** (see [`LICE
 | Allowed | Not allowed |
 |---------|-------------|
 | Learn, evaluate, modify, and share for non-commercial use | Sell MonitrixDB or offer it as a paid/hosted commercial service |
-| Fork and improve the code | Remove SolusiDB attribution / branding |
+| Fork and improve the code | Remove SolusiDB attribution (`LICENSE` / `NOTICE` / visible credit) |
+| Use a **different product name or logo** in a fork, with clear SolusiDB credit | Imply the fork is an official SolusiDB/MonitrixDB product |
 | Credit must remain: **“MonitrixDB — a SolusiDB project”** | Production use for paying customers without a commercial agreement |
+
+**Rebranding does not waive the license.** A new name or logo does not allow commercial use and does not allow removing SolusiDB attribution.
 
 For **commercial** licensing, contact SolusiDB via the repository maintainer.

@@ -4,5 +4,16 @@ Copyright (c) SolusiDB and contributors.
 This product is a SolusiDB project.
 Website / contact: use the project repository owner channels for SolusiDB.
 
-Required attribution for forks and redistributions:
+Required attribution for forks and redistributions
+--------------------------------------------------
+Retain this NOTICE (and the LICENSE) with every substantial copy or
+derivative. Public distributions must include a visible credit such as:
+
   "MonitrixDB — a SolusiDB project"
+
+Product rename / logo replacement
+---------------------------------
+Forks may use a different product name and logos for non-commercial use,
+but must not remove SolusiDB attribution or imply official endorsement.
+Commercial use of any derivative still requires a separate SolusiDB license.
+See LICENSE sections 2–4.
