@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/solusidb/monitrixdb/security/advisories/new
+    about: Please report security issues privately — do not open a public issue.
+  - name: Documentation / README
+    url: https://github.com/solusidb/monitrixdb/blob/master/README.md
+    about: Install, architecture, and troubleshooting for MonitrixDB.
