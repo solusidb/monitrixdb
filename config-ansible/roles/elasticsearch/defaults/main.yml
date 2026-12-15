@@ -9,7 +9,7 @@ elasticsearch_transport_port: 9300
 elasticsearch_heap_size: "512m"
 elasticsearch_data_dir: "/var/lib/elasticsearch"
 elasticsearch_log_dir: "/var/log/elasticsearch"
-elasticsearch_seed_hosts: []          # ["10.88.0.11", "10.88.0.12"]
+elasticsearch_seed_hosts: []          # e.g. ["192.0.2.11", "192.0.2.12"]
 elasticsearch_initial_master_nodes: [] # same as seed for first bootstrap
 elasticsearch_network_host: "0.0.0.0"
 # Security off for lab/demo self-managed; enable for production via vars
