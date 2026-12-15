@@ -194,6 +194,9 @@ scripts/**
 !SECURITY.md
 !LICENSE
 !NOTICE
+!.github/**/*.md
+!.github/CODE_OF_CONDUCT.md
+!.github/pull_request_template.md
 
 # Large binary / local packages
 *.pkg
