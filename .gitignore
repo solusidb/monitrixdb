@@ -211,10 +211,11 @@ control-plane/test_with_data.sh
 
 # Private lab (demo nodes / wipe tooling) — keep local, never publish
 
-# control-plane one-off / local helper scripts (keep product app/ + alembic/)
+# control-plane one-off / local helper scripts (keep product app/ + alembic/ + tests/)
 control-plane/test_*.py
 control-plane/test_*.sh
-control-plane/tests/
+!control-plane/tests/
+!control-plane/tests/*.py
 control-plane/dbaas_cli.py
 control-plane/remove_patroni_targets.py
 control-plane/sync_prom_sd_for_node.py

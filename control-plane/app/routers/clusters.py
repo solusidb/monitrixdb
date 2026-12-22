@@ -3377,6 +3377,7 @@ class SSHTestRequest(BaseModel):
     jumphost_user: Optional[str] = None
     jumphost_key_path: Optional[str] = None
     jumphost_password: Optional[str] = None
+    run_preflight: bool = True
 
 ALLOWED_NODE_ACTIONS = {
     "schedule_maintenance": "Schedule Maintenance",
@@ -6781,6 +6782,7 @@ def _is_private_ip(host: str) -> bool:
 
 
 @router.post("/test-ssh")
+@router.post("/ssh-preflight")
 def test_ssh_connection(request: SSHTestRequest) -> Dict[str, Any]:
     if not PARAMIKO_AVAILABLE:
         raise HTTPException(status_code=503, detail="SSH testing is not available. Please install paramiko: pip install paramiko")
@@ -6863,18 +6865,36 @@ def test_ssh_connection(request: SSHTestRequest) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"SSH connection failed: {str(e)}{private_ip_hint}")
         
         # If we reach here, SSH connection was successful
+        preflight: Optional[Dict[str, Any]] = None
         try:
-            stdin, stdout, stderr = ssh.exec_command('echo "SSH connection test successful"', timeout=5)
-            exit_status = stdout.channel.recv_exit_status()
-            if exit_status != 0:
-                error_output = stderr.read().decode('utf-8')
-                ssh.close()
-                raise HTTPException(status_code=400, detail=f"Command execution failed: {error_output}")
+            if request.run_preflight:
+                from ..services.ssh_preflight import run_ssh_preflight
+
+                preflight = run_ssh_preflight(
+                    ssh,
+                    sudo_password=request.ssh_sudo_password,
+                    timeout=12,
+                )
+            else:
+                stdin, stdout, stderr = ssh.exec_command('echo "SSH connection test successful"', timeout=5)
+                exit_status = stdout.channel.recv_exit_status()
+                if exit_status != 0:
+                    error_output = stderr.read().decode('utf-8')
+                    ssh.close()
+                    raise HTTPException(status_code=400, detail=f"Command execution failed: {error_output}")
+        except HTTPException:
+            raise
         except Exception as e:
             ssh.close()
             raise HTTPException(status_code=400, detail=f"Failed to execute command: {str(e)}")
         ssh.close()
-        return {"success": True, "message": f"SSH connection successful to {request.host}:{request.ssh_port} as {request.ssh_user}"}
+        result: Dict[str, Any] = {
+            "success": True,
+            "message": f"SSH connection successful to {request.host}:{request.ssh_port} as {request.ssh_user}",
+        }
+        if preflight is not None:
+            result["preflight"] = preflight
+        return result
     except HTTPException:
         raise
     except Exception as e:

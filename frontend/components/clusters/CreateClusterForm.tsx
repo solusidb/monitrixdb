@@ -1313,10 +1313,43 @@ interface FormData {
   backendServerIps: string;
 }
 
+interface PreflightCheckItem {
+  ok: boolean;
+  detail: string;
+  mode?: string;
+  version?: string | null;
+  free_gb?: number;
+  total_mb?: number;
+  cores?: number;
+}
+
+interface PreflightResult {
+  passed: boolean;
+  os: {
+    id: string;
+    version: string;
+    pretty: string;
+    kernel: string;
+    arch: string;
+  };
+  checks: {
+    ssh: PreflightCheckItem;
+    sudo: PreflightCheckItem;
+    python3: PreflightCheckItem;
+    systemd: PreflightCheckItem;
+    disk: PreflightCheckItem;
+    memory: PreflightCheckItem;
+    cpu: PreflightCheckItem;
+  };
+  warnings: string[];
+  errors: string[];
+}
+
 interface NodeStatus {
   ip: string;
   status: 'idle' | 'checking' | 'success' | 'error' | 'needs_confirmation';
   message?: string;
+  preflight?: PreflightResult;
   serviceCheck?: {
     service_exists: boolean;
     service_running: boolean;
@@ -1340,6 +1373,15 @@ export function CreateClusterForm() {
   const [replicaNodeStatus, setReplicaNodeStatus] = useState<Record<number, NodeStatus>>({});
   const [haproxyNodeStatus, setHaproxyNodeStatus] = useState<NodeStatus | null>(null);
   const [pgbouncerNodeStatus, setPgbouncerNodeStatus] = useState<NodeStatus | null>(null);
+  const [preflightHost, setPreflightHost] = useState('');
+  const [preflightRunning, setPreflightRunning] = useState(false);
+  const [preflightResult, setPreflightResult] = useState<{
+    host: string;
+    ok: boolean;
+    message?: string;
+    error?: string;
+    preflight?: PreflightResult;
+  } | null>(null);
   const [showProvisioningProgress, setShowProvisioningProgress] = useState(false);
   const [provisioningClusterId, setProvisioningClusterId] = useState<string | null>(null);
   const [provisioningJobId, setProvisioningJobId] = useState<string | null>(null);
@@ -2015,6 +2057,71 @@ export function CreateClusterForm() {
           message: error?.message || 'Cannot connect via SSH' 
         });
       }
+    }
+  };
+
+  const runSshPreflightCheck = async () => {
+    const targetHost = preflightHost.trim();
+    if (!targetHost) return;
+    if (!form.sshUser || !form.sshPort || (!form.sshKeyPath && !form.sshPassword)) {
+      setPreflightResult({
+        host: targetHost,
+        ok: false,
+        error: 'Fill in SSH User, SSH Port, and either SSH Key Path or SSH Password first.'
+      });
+      return;
+    }
+
+    setPreflightRunning(true);
+    setPreflightResult(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch('/api/clusters/test-ssh', {
+        signal: controller.signal,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: targetHost,
+          ssh_user: form.sshUser,
+          ssh_key_path: form.sshKeyPath || undefined,
+          ssh_password: form.sshPassword || undefined,
+          ssh_port: parseInt(form.sshPort || '22', 10),
+          ssh_sudo_password: form.sshSudoPassword || undefined,
+          run_preflight: true,
+          ...(form.jumphostHost?.trim() && {
+            jumphost_host: form.jumphostHost.trim(),
+            jumphost_port: parseInt(form.jumphostPort || '22', 10),
+            jumphost_user: form.jumphostUser?.trim() || undefined,
+            jumphost_key_path: form.jumphostKeyPath?.trim() || undefined
+          })
+        })
+      });
+      clearTimeout(timeoutId);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        setPreflightResult({
+          host: targetHost,
+          ok: data.preflight ? data.preflight.passed : true,
+          message: data.message,
+          preflight: data.preflight
+        });
+      } else {
+        setPreflightResult({
+          host: targetHost,
+          ok: false,
+          error: data.detail || data.error || data.message || `Preflight failed (HTTP ${response.status})`
+        });
+      }
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      setPreflightResult({
+        host: targetHost,
+        ok: false,
+        error: err?.name === 'AbortError' ? 'SSH preflight timed out after 30s.' : (err?.message || 'Preflight request failed')
+      });
+    } finally {
+      setPreflightRunning(false);
     }
   };
 
@@ -3441,6 +3548,113 @@ export function CreateClusterForm() {
                     />
                   </div>
                 </div>
+              </div>
+
+              <div className="space-y-3 rounded-lg border border-emerald-200 bg-emerald-50/60 p-4 dark:border-emerald-900/40 dark:bg-emerald-950/20">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
+                      SSH Preflight Check
+                    </h3>
+                    <p className="text-xs text-gray-600 dark:text-neutral-400">
+                      Verify SSH connectivity, passwordless sudo, Python 3, systemd, and host resources before provisioning.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={preflightHost}
+                    onChange={(e) => setPreflightHost(e.target.value)}
+                    placeholder="Target host IP or hostname (e.g. 10.0.1.10)"
+                    className="flex-1 rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20 dark:border-neutral-700 dark:bg-neutral-800 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={runSshPreflightCheck}
+                    disabled={preflightRunning || !preflightHost.trim()}
+                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {preflightRunning && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {preflightRunning ? 'Checking host…' : 'Run Preflight Check'}
+                  </button>
+                </div>
+
+                {preflightResult && (
+                  <div
+                    className={`rounded-lg border p-3 text-xs ${
+                      preflightResult.ok
+                        ? 'border-green-300 bg-green-50 text-green-900 dark:border-green-800 dark:bg-green-950/30 dark:text-green-200'
+                        : 'border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold">
+                      <span>
+                        {preflightResult.ok ? '✓ Preflight passed' : '✗ Preflight failed'} — {preflightResult.host}
+                      </span>
+                      {preflightResult.preflight?.os?.pretty && (
+                        <span className="font-normal opacity-80">
+                          {preflightResult.preflight.os.pretty} ({preflightResult.preflight.os.arch})
+                        </span>
+                      )}
+                    </div>
+
+                    {preflightResult.error && (
+                      <p className="mt-1 whitespace-pre-line">{preflightResult.error}</p>
+                    )}
+
+                    {preflightResult.preflight && (
+                      <>
+                        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                          {(
+                            [
+                              ['SSH', preflightResult.preflight.checks.ssh],
+                              ['Sudo', preflightResult.preflight.checks.sudo],
+                              ['Python 3', preflightResult.preflight.checks.python3],
+                              ['systemd', preflightResult.preflight.checks.systemd],
+                              ['CPU / RAM', {
+                                ok: preflightResult.preflight.checks.memory.ok,
+                                detail: `${preflightResult.preflight.checks.cpu.detail} · ${preflightResult.preflight.checks.memory.detail}`
+                              }],
+                              ['Disk', preflightResult.preflight.checks.disk]
+                            ] as Array<[string, PreflightCheckItem]>
+                          ).map(([label, item]) => (
+                            <div
+                              key={label}
+                              className="rounded border border-black/10 bg-white/70 px-2.5 py-1.5 dark:border-white/10 dark:bg-neutral-900/50"
+                            >
+                              <div className="flex items-center justify-between font-medium">
+                                <span>{label}</span>
+                                <span className={item.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}>
+                                  {item.ok ? 'OK' : 'WARN'}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 truncate opacity-80" title={item.detail}>
+                                {item.detail}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {preflightResult.preflight.errors.length > 0 && (
+                          <ul className="mt-2 list-disc space-y-0.5 pl-4 text-red-700 dark:text-red-300">
+                            {preflightResult.preflight.errors.map((e, i) => (
+                              <li key={i}>{e}</li>
+                            ))}
+                          </ul>
+                        )}
+
+                        {preflightResult.preflight.warnings.length > 0 && (
+                          <ul className="mt-2 list-disc space-y-0.5 pl-4 text-amber-800 dark:text-amber-300">
+                            {preflightResult.preflight.warnings.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="space-y-4 rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-neutral-700 dark:bg-neutral-800">

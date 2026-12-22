@@ -2,6 +2,12 @@
   <img src="frontend/public/logo.png" alt="MonitrixDB" width="420" />
 </p>
 
+<p align="center">
+  <a href="https://github.com/solusidb/monitrixdb/actions/workflows/ci.yml">
+    <img src="https://github.com/solusidb/monitrixdb/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+</p>
+
 # MonitrixDB
 
 **MonitrixDB** is a source-available, self-hosted DBaaS/MSP control plane for provisioning and operating multi-engine database fleets with Ansible.  
@@ -20,20 +26,40 @@ It manages database fleets on your own VMs (on‑prem or cloud) through a web UI
 
 ## Table of contents
 
-1. [Quick start (Docker)](#quick-start-docker)
-2. [Supported engines](#supported-engines)
-3. [Architecture](#architecture)
-4. [Technology stack](#technology-stack)
-5. [Repository layout](#repository-layout)
-6. [Installation — Docker (full)](#installation--docker-full)
-7. [Installation — local development](#installation--local-development)
-8. [First login & provisioning](#first-login--provisioning)
-9. [Configuration reference](#configuration-reference)
-10. [Day‑2 operations](#day-2-operations)
-11. [Troubleshooting](#troubleshooting)
-12. [Security notes](#security-notes)
-13. [Why this repository is public](#why-this-repository-is-public)
-14. [License](#license)
+1. [Screenshots](#screenshots)
+2. [Quick start (Docker)](#quick-start-docker)
+3. [Supported engines](#supported-engines)
+4. [Architecture](#architecture)
+5. [Technology stack](#technology-stack)
+6. [Repository layout](#repository-layout)
+7. [Installation — Docker (full)](#installation--docker-full)
+8. [Installation — local development](#installation--local-development)
+9. [First login & provisioning](#first-login--provisioning)
+10. [Configuration reference](#configuration-reference)
+11. [Day‑2 operations](#day-2-operations)
+12. [Troubleshooting](#troubleshooting)
+13. [Security notes](#security-notes)
+14. [Why this repository is public](#why-this-repository-is-public)
+15. [License](#license)
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="assets/screenshots/dashboard.png" alt="MonitrixDB Executive Dashboard" width="900" />
+</p>
+<p align="center"><em>Executive operations dashboard — fleet health score, active clusters, and recent automation jobs.</em></p>
+
+<p align="center">
+  <img src="assets/screenshots/clusters.png" alt="MonitrixDB Multi-Engine Cluster Fleet" width="900" />
+</p>
+<p align="center"><em>Multi-engine database fleet overview — PostgreSQL, MySQL/MariaDB, MongoDB, Redis, ClickHouse, SQL Server, and Elasticsearch.</em></p>
+
+<p align="center">
+  <img src="assets/screenshots/create-cluster.png" alt="MonitrixDB Create Cluster Wizard" width="900" />
+</p>
+<p align="center"><em>Guided cluster provisioning wizard with built-in SSH Preflight Check (sudo, Python 3, systemd, CPU/RAM/disk).</em></p>
 
 ---
 
@@ -265,7 +291,7 @@ npm run dev            # http://127.0.0.1:3000
 2. Sign in with `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` from `.env.docker`.
 3. Explore the UI — no SSH key needed for this step.
 4. Before provisioning remote DBs: place an SSH private key in `docker/ssh/` and restart `api` / `celery-worker`.
-5. Use **Create Cluster**: technology → version → SSH → nodes → review.
+5. Use **Create Cluster**: technology → version → SSH (use **Run Preflight Check** to verify SSH, passwordless `sudo`, `python3`, `systemd`, and host CPU/RAM/disk — or call `POST /clusters/ssh-preflight`) → nodes → review.
 6. Watch the job; on success open the cluster for monitoring and day‑2 actions.
 
 | Topology | Typical nodes |
