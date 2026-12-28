@@ -1,13 +1,12 @@
-# DNS:
-#   demo.monitrixdb.com → VM IP  (MonitrixDB)
-#
-# Caddy issues Let's Encrypt certs automatically (ports 80/443 open).
+# Set CADDY_SITE to your public domain (DNS A/AAAA → this host) to get
+# automatic Let's Encrypt certificates. Ports 80/443 must be reachable.
+# The default ":80" serves plain HTTP for local use.
 
 {
-	email info@monitrixdb.com
+	email {$CADDY_ACME_EMAIL:admin@localhost}
 }
 
-demo.monitrixdb.com {
+{$CADDY_SITE::80} {
 	encode gzip
 
 	# Control-plane auth + OpenAPI (Google OAuth callback lives here)

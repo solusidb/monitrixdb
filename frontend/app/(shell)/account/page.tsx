@@ -75,6 +75,7 @@ export default function AccountPage() {
         const detail = data?.detail;
         throw new Error(typeof detail === 'string' ? detail : 'Could not change password');
       }
+      if (data.access_token) localStorage.setItem('token', data.access_token);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');

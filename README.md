@@ -73,14 +73,19 @@ Run the control plane on your laptop or a VM in about five minutes.
 git clone https://github.com/solusidb/monitrixdb.git
 cd monitrixdb
 
-cp .env.docker.example .env.docker
-# Edit .env.docker — at minimum replace every changeme / change-me-* value
-# Keep FRONTEND_PUBLIC_URL=http://localhost:3000 for a local demo
+# Generates .env.docker with random secrets and free host ports
+./scripts/setup.sh
 
+# Run prebuilt images (amd64 / arm64)
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.ghcr.yml up -d
+
+# Or build from source
 docker compose --env-file .env.docker up -d --build
 ```
 
-Wait until containers are healthy, then open the UI:
+`./scripts/setup.sh --start-ghcr` (or `--start`) runs setup and starts the stack in one step. Use `--domain db.example.com` for a public HTTPS deployment. Pin a release with `MONITRIXDB_VERSION=v0.2.1` in `.env.docker`.
+
+Wait until containers are healthy, then open the UI URL printed by the setup script:
 
 ```bash
 docker compose --env-file .env.docker ps
@@ -91,9 +96,9 @@ curl -s http://127.0.0.1:8000/health   # → {"status":"ok"}
 |------|-------------|
 | UI | http://localhost:3000 |
 | API health | http://localhost:8000/health |
-| Login | `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` from `.env.docker` (default example: `admin` / `ChangeMe-MonitrixDB-Now!`) |
+| Login | `admin` and the `DEFAULT_PASSWORD` generated in `.env.docker`. You must set a new password on first login. |
 
-SSH keys are **not** required just to open the UI. Add a key under `docker/ssh/` before you provision remote database hosts (see [First login & provisioning](#first-login--provisioning)).
+SSH keys are **not** required just to open the UI. You can generate one from the **Create Cluster** wizard when you provision remote database hosts (see [First login & provisioning](#first-login--provisioning)).
 
 Stop / wipe local demo data:
 
@@ -164,7 +169,7 @@ Cloud-managed import (RDS / Aurora / Cloud SQL style endpoints) is supported for
 ├── security/               # Vault policies, Keycloak samples
 ├── scripts/                # Deploy / install / setup helpers
 ├── docker-compose.yml      # All-in-one platform stack
-└── .env.docker.example     # Env template (copy → .env.docker)
+└── .env.docker.example     # Env template (./scripts/setup.sh → .env.docker)
 ```
 
 Included under `scripts/`:
@@ -195,18 +200,16 @@ Use this when deploying to a VM with DNS/TLS, or when you need provisioning over
 ```bash
 git clone https://github.com/solusidb/monitrixdb.git
 cd monitrixdb
-cp .env.docker.example .env.docker
+./scripts/setup.sh --domain your.domain   # omit --domain for localhost
 ```
 
-2. Edit `.env.docker`:
+2. Review `.env.docker`:
 
-- Replace every `changeme` / `change-me-*` secret
-- Change `DEFAULT_PASSWORD`
-- For a public host: set `FRONTEND_PUBLIC_URL` / `BACKEND_PUBLIC_URL` to `https://your.domain`
 - Set `BACKEND_SERVER_IP` to the IP that managed DB hosts should call back to
-- Align `docker/caddy/Caddyfile` hostnames with your domain if you use Caddy TLS
+- Set `CADDY_ACME_EMAIL` for Let's Encrypt notices on a public host
+- If you copy `.env.docker.example` by hand instead, replace every `changeme` / `change-me-*` secret and set `CADDY_SITE`, `FRONTEND_PUBLIC_URL`, and `BACKEND_PUBLIC_URL`
 
-3. (Optional) Mount an SSH key for provisioning:
+3. (Optional) Mount an existing SSH key for provisioning, or generate one later in the UI:
 
 ```bash
 mkdir -p docker/ssh
@@ -235,15 +238,19 @@ curl -s http://127.0.0.1:8000/health
 | `redis` | 127.0.0.1:6379 | Celery broker |
 | `prometheus` | 127.0.0.1:9090 | Metrics |
 | `vault` | 127.0.0.1:8200 | Secrets (dev mode in Compose) |
-| `caddy` | 80 / 443 | TLS reverse proxy (needs real DNS + Caddyfile host) |
+| `caddy` | 80 / 443 | Reverse proxy (TLS when `CADDY_SITE` is a real domain) |
 
-Port conflicts? Override with `FRONTEND_HOST_PORT`, `API_HOST_PORT`, `POSTGRES_HOST_PORT`, etc. in `.env.docker`.
+The setup script remaps busy ports automatically. To change them later, override `FRONTEND_HOST_PORT`, `API_HOST_PORT`, `POSTGRES_HOST_PORT`, etc. in `.env.docker`.
 
 ### Update
 
 ```bash
 git pull
 docker compose --env-file .env.docker up -d --build
+
+# Prebuilt images
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.ghcr.yml pull
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.ghcr.yml up -d
 ```
 
 Or from a laptop: `VM_HOST=… VM_USER=… ./scripts/deploy-docker-rsync.sh`
@@ -288,10 +295,10 @@ npm run dev            # http://127.0.0.1:3000
 ## First login & provisioning
 
 1. Open http://localhost:3000 (or your public URL).
-2. Sign in with `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` from `.env.docker`.
+2. Sign in with `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` from `.env.docker`, then choose a new password when prompted.
 3. Explore the UI — no SSH key needed for this step.
-4. Before provisioning remote DBs: place an SSH private key in `docker/ssh/` and restart `api` / `celery-worker`.
-5. Use **Create Cluster**: technology → version → SSH (use **Run Preflight Check** to verify SSH, passwordless `sudo`, `python3`, `systemd`, and host CPU/RAM/disk — or call `POST /clusters/ssh-preflight`) → nodes → review.
+4. Before provisioning remote DBs: in the SSH step, select a key from `docker/ssh/` or click **Generate key**, then add its public key to `~/.ssh/authorized_keys` on each target host. Generated keys are stored in the `ssh_keys` Docker volume.
+5. Use **Create Cluster**: technology → version → SSH (use **Run Preflight Check** to verify SSH, passwordless `sudo`, `python3`, `systemd`, and host CPU/RAM/disk — or call `POST /clusters/ssh-preflight`) → nodes (each node shows its own preflight result) → review.
 6. Watch the job; on success open the cluster for monitoring and day‑2 actions.
 
 | Topology | Typical nodes |
@@ -312,12 +319,17 @@ npm run dev            # http://127.0.0.1:3000
 | `CELERY_BROKER_URL` | Redis for Celery |
 | `JWT_SECRET` / `SECRET_KEY` | Auth / sessions |
 | `DEFAULT_USERNAME` / `DEFAULT_PASSWORD` | Bootstrap operator login |
+| `FORCE_PASSWORD_CHANGE` | Require replacing the bootstrap password on first login (default `true`) |
+| `CADDY_SITE` / `CADDY_ACME_EMAIL` | Public domain and ACME contact for Caddy |
+| `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | Optional AI recommendations |
+| `BACKUP_ENCRYPTION_PASSPHRASE` | Optional at-rest backup encryption |
+| `MONITRIXDB_VERSION` | Prebuilt image tag used by `docker-compose.ghcr.yml` |
 | `VAULT_ADDR` / `VAULT_*` | Secrets backend |
 | `BACKEND_SERVER_IP` | IP DB hosts use for grants / callbacks |
 | `FRONTEND_PUBLIC_URL` | Public UI URL (SSO, emails) |
-| `SMTP_*` | Login notification email |
+| `SMTP_*`, `LOGIN_NOTIFY_ENABLED`, `LOGIN_NOTIFY_TO` | Optional login notification email |
 
-Copy `.env.docker.example` → `.env.docker` (or `control-plane/.env.example` → `.env`).  
+Generate `.env.docker` with `./scripts/setup.sh` (or `control-plane/.env.example` → `.env`).  
 Never commit real env files or SSH private keys.
 
 ---
@@ -348,7 +360,7 @@ docker compose --env-file .env.docker restart api
 | API never becomes ready / password auth failed | Wipe volumes once after changing `DB_PASSWORD`: `docker compose --env-file .env.docker down -v` then `up -d --build` |
 | UI loads but login fails | Confirm you edited `.env.docker` and rebuilt/restarted; check `docker compose logs api` |
 | `/health` not ok | `docker compose --env-file .env.docker logs -f api postgres redis` |
-| Provision jobs fail on SSH | Ensure `docker/ssh/id_*` exists, mode `600`, and the public key is on the target hosts |
+| Provision jobs fail on SSH | Select or generate a key in the SSH step and ensure its public key is on the target hosts. Mounted keys need mode `600`. |
 | Want a clean reinstall | `docker compose --env-file .env.docker down -v && docker compose --env-file .env.docker up -d --build` |
 
 ---

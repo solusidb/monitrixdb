@@ -2,16 +2,59 @@
 # Managed PostgreSQL/MySQL customer nodes are NOT included (provision later).
 #
 # Usage:
-#   cp .env.docker.example .env.docker
+#   ./scripts/setup.sh
 #   docker compose --env-file .env.docker up -d --build
 #
 # Public host (via Caddy):
-#   https://demo.monitrixdb.com → MonitrixDB UI
+#   Set CADDY_SITE=your.domain and FRONTEND_PUBLIC_URL=https://your.domain
 #
 # Direct ports:
 #   3000 FE · 8000 API · 9090 Prom · 8200 Vault
 
 name: dbone
+
+# Shared by api, celery-worker and celery-beat so secrets and integrations match.
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/0
+  PROMETHEUS_URL: http://prometheus:9090
+  VAULT_URL: http://vault:8200
+  VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
+  PROM_SD_DIR: /prometheus_sd
+  JOB_LOGS_DIR: /opt/dbOne/control-plane/logs
+  SSH_KEY_DIR: /root/.ssh
+  SSH_MANAGED_KEY_DIR: /opt/dbOne/ssh-keys
+  BACKEND_URL: ${BACKEND_PUBLIC_URL:-http://localhost:8000}
+  FRONTEND_URL: ${FRONTEND_PUBLIC_URL:-http://localhost:3000}
+  BACKEND_SERVER_IP: ${BACKEND_SERVER_IP:-}
+  SECRET_KEY: ${SECRET_KEY:-change-me-secret-key-min-32-chars-long}
+  JWT_SECRET: ${JWT_SECRET:-change-me-jwt-secret-min-32-chars-long}
+  LICENSE_SIGNING_SECRET: ${LICENSE_SIGNING_SECRET:-change-me-license-signing-secret}
+  DEFAULT_USERNAME: ${DEFAULT_USERNAME:-admin}
+  DEFAULT_PASSWORD: ${DEFAULT_PASSWORD:-ChangeMe-MonitrixDB-Now!}
+  FORCE_PASSWORD_CHANGE: ${FORCE_PASSWORD_CHANGE:-true}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-noreply@localhost}
+  SMTP_TLS: ${SMTP_TLS:-true}
+  SMTP_SSL: ${SMTP_SSL:-false}
+  LOGIN_NOTIFY_TO: ${LOGIN_NOTIFY_TO:-}
+  LOGIN_NOTIFY_ENABLED: ${LOGIN_NOTIFY_ENABLED:-false}
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GOOGLE_WHITELIST: ${GOOGLE_WHITELIST:-}
+  GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost:8000/auth/google/callback}
+  BACKUP_ENCRYPTION_PASSPHRASE: ${BACKUP_ENCRYPTION_PASSPHRASE:-}
+  BACKUP_ENCRYPTION_VAULT_PATH: ${BACKUP_ENCRYPTION_VAULT_PATH:-backups/encryption}
+  BACKUP_BUCKET: ${BACKUP_BUCKET:-dbaas-backups}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_API_URL: ${OPENROUTER_API_URL:-}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openai/gpt-4o-mini}
+  ALLOW_LABEL_DB_PASSWORDS: ${ALLOW_LABEL_DB_PASSWORDS:-false}
+  MULTI_TENANT_ENABLED: ${MULTI_TENANT_ENABLED:-false}
 
 services:
   caddy:
@@ -27,7 +70,9 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     environment:
-      FRONTEND_PUBLIC_URL: ${FRONTEND_PUBLIC_URL:-https://demo.monitrixdb.com}
+      CADDY_SITE: ${CADDY_SITE:-:80}
+      CADDY_ACME_EMAIL: ${CADDY_ACME_EMAIL:-admin@localhost}
+
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -87,6 +132,7 @@ services:
       - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
 
   api:
+    image: ${CONTROL_PLANE_IMAGE:-monitrixdb-control-plane:local}
     build:
       context: .
       dockerfile: docker/control-plane/Dockerfile
@@ -97,35 +143,9 @@ services:
       redis:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      PROMETHEUS_URL: http://prometheus:9090
-      VAULT_URL: http://vault:8200
-      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
-      PROM_SD_DIR: /prometheus_sd
-      BACKEND_URL: ${BACKEND_PUBLIC_URL:-https://demo.monitrixdb.com}
-      FRONTEND_URL: ${FRONTEND_PUBLIC_URL:-https://demo.monitrixdb.com}
-      BACKEND_SERVER_IP: ${BACKEND_SERVER_IP:-}
-      SECRET_KEY: ${SECRET_KEY:-change-me-secret-key-min-32-chars-long}
-      JWT_SECRET: ${JWT_SECRET:-change-me-jwt-secret-min-32-chars-long}
-      LICENSE_SIGNING_SECRET: ${LICENSE_SIGNING_SECRET:-change-me-license-signing-secret}
+      <<: *backend-env
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
-      # Login activity emails → info@monitrixdb.com
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-noreply@monitrixdb.com}
-      SMTP_TLS: ${SMTP_TLS:-true}
-      SMTP_SSL: ${SMTP_SSL:-false}
-      LOGIN_NOTIFY_TO: ${LOGIN_NOTIFY_TO:-info@monitrixdb.com}
-      LOGIN_NOTIFY_ENABLED: ${LOGIN_NOTIFY_ENABLED:-true}
-      GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-https://demo.monitrixdb.com/auth/google/callback}
-      JOB_LOGS_DIR: /opt/dbOne/control-plane/logs
       ENABLE_API_DOCS: ${ENABLE_API_DOCS:-false}
-      DEFAULT_USERNAME: ${DEFAULT_USERNAME:-admin}
-      DEFAULT_PASSWORD: ${DEFAULT_PASSWORD:-ChangeMe-MonitrixDB-Now!}
       ENABLE_LOGIN_RATE_LIMIT: ${ENABLE_LOGIN_RATE_LIMIT:-true}
       ADD_SECURITY_HEADERS: ${ADD_SECURITY_HEADERS:-true}
     volumes:
@@ -133,11 +153,13 @@ services:
       - job_logs:/opt/dbOne/control-plane/logs
       - ./config-ansible:/opt/dbOne/config-ansible:ro
       - ${SSH_DIR:-./docker/ssh}:/root/.ssh:ro
+      - ssh_keys:/opt/dbOne/ssh-keys
     ports:
       - "${API_HOST_PORT:-8000}:8000"
     command: ["api"]
 
   celery-worker:
+    image: ${CONTROL_PLANE_IMAGE:-monitrixdb-control-plane:local}
     build:
       context: .
       dockerfile: docker/control-plane/Dockerfile
@@ -150,27 +172,21 @@ services:
       api:
         condition: service_started
     environment:
-      DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      PROMETHEUS_URL: http://prometheus:9090
-      VAULT_URL: http://vault:8200
-      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
-      PROM_SD_DIR: /prometheus_sd
-      BACKEND_SERVER_IP: ${BACKEND_SERVER_IP:-}
+      <<: *backend-env
       CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-2}
       # Process-pool autoscale: "max,min" e.g. 10,2 — omit to use fixed CELERY_CONCURRENCY
       CELERY_AUTOSCALE: ${CELERY_AUTOSCALE:-}
       CELERY_LOGLEVEL: ${CELERY_LOGLEVEL:-info}
-      JOB_LOGS_DIR: /opt/dbOne/control-plane/logs
     volumes:
       - prometheus_sd:/prometheus_sd
       - job_logs:/opt/dbOne/control-plane/logs
       - ./config-ansible:/opt/dbOne/config-ansible
       - ${SSH_DIR:-./docker/ssh}:/root/.ssh:ro
+      - ssh_keys:/opt/dbOne/ssh-keys:ro
     command: ["worker"]
 
   celery-beat:
+    image: ${CONTROL_PLANE_IMAGE:-monitrixdb-control-plane:local}
     build:
       context: .
       dockerfile: docker/control-plane/Dockerfile
@@ -181,16 +197,12 @@ services:
       api:
         condition: service_started
     environment:
-      DATABASE_URL: postgresql+psycopg://user_dbaone:${DB_PASSWORD:-changeme}@postgres:5432/dbone
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/0
-      PROMETHEUS_URL: http://prometheus:9090
-      VAULT_URL: http://vault:8200
-      VAULT_TOKEN: ${VAULT_DEV_TOKEN:-changeme-vault-dev-token}
+      <<: *backend-env
       CELERY_LOGLEVEL: ${CELERY_LOGLEVEL:-info}
     command: ["beat"]
 
   frontend:
+    image: ${FRONTEND_IMAGE:-monitrixdb-frontend:local}
     build:
       context: .
       dockerfile: docker/frontend/Dockerfile
@@ -210,5 +222,6 @@ volumes:
   dbone_promdata:
   prometheus_sd:
   job_logs:
+  ssh_keys:
   caddy_data:
   caddy_config:

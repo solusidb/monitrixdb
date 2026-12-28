@@ -186,12 +186,16 @@ def run_ssh_preflight(
     timeout: int = 12,
 ) -> Dict[str, Any]:
     """Run the preflight probe over an established paramiko.SSHClient."""
-    stdin, stdout, stderr = ssh_client.exec_command(
-        f"sh -c {PREFLIGHT_PROBE_SCRIPT!r}",
-        timeout=timeout,
-    )
-    _ = stdout.channel.recv_exit_status()
+    # Feed the probe on stdin so it runs unchanged regardless of the login shell.
+    stdin, stdout, stderr = ssh_client.exec_command("sh -s", timeout=timeout)
+    stdin.write(PREFLIGHT_PROBE_SCRIPT + "\n")
+    stdin.flush()
+    stdin.channel.shutdown_write()
     out_text = stdout.read().decode("utf-8", errors="replace")
+    exit_status = stdout.channel.recv_exit_status()
+    if exit_status != 0 or "DISK_KB=" not in out_text:
+        err_text = stderr.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"SSH preflight probe failed (exit {exit_status}): {err_text[:300]}")
 
     sudo_with_password_ok = False
     if sudo_password and "SUDO_OK=0" in out_text:
@@ -199,6 +203,7 @@ def run_ssh_preflight(
             s_in, s_out, _s_err = ssh_client.exec_command("sudo -S -p '' true", timeout=8)
             s_in.write(sudo_password + "\n")
             s_in.flush()
+            s_in.channel.shutdown_write()
             sudo_with_password_ok = s_out.channel.recv_exit_status() == 0
         except Exception:
             sudo_with_password_ok = False

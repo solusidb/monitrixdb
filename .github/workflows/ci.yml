@@ -68,3 +68,18 @@ jobs:
 
       - name: Validate docker-compose.yml
         run: docker compose --env-file .env.docker.example config -q
+
+      - name: Validate GHCR override
+        run: docker compose --env-file .env.docker.example -f docker-compose.yml -f docker-compose.ghcr.yml config -q
+
+      - name: Run setup script
+        run: |
+          ./scripts/setup.sh --output /tmp/monitrix.env >/dev/null
+          if grep -Eq '^[A-Z_]+=change-?me' /tmp/monitrix.env; then
+            echo "Placeholder secret left in generated env" >&2
+            exit 1
+          fi
+          docker compose --env-file /tmp/monitrix.env config -q
+
+      - name: Validate Caddyfile
+        run: docker run --rm -v "$PWD/docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.8-alpine caddy validate --config /etc/caddy/Caddyfile

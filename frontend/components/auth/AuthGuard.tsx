@@ -42,6 +42,11 @@ export function AuthGuard({ children }: AuthGuardProps) {
         });
 
         if (response.ok) {
+          const me = await response.json().catch(() => ({}));
+          if (me.must_change_password) {
+            router.replace('/login');
+            return;
+          }
           // Token is valid
           setIsAuthenticated(true);
         } else {

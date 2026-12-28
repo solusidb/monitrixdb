@@ -1,6 +1,12 @@
 """Unit tests for SSH preflight check parsing and evaluation."""
 
-from app.services.ssh_preflight import parse_preflight_output
+import os
+import subprocess
+import sys
+
+import pytest
+
+from app.services.ssh_preflight import parse_preflight_output, run_ssh_preflight
 
 
 HEALTHY_UBUNTU_OUTPUT = """
@@ -103,3 +109,89 @@ def test_parse_preflight_empty_output_resilient():
     assert result["passed"] is False
     assert result["os"]["pretty"] == "Unknown Linux"
     assert len(result["errors"]) == 2
+
+
+class _LocalChannel:
+    def __init__(self, proc):
+        self.proc = proc
+
+    def shutdown_write(self):
+        self.proc.stdin.close()
+
+    def recv_exit_status(self):
+        return self.proc.wait(timeout=15)
+
+
+class _LocalStdin:
+    def __init__(self, channel):
+        self.channel = channel
+
+    def write(self, data):
+        self.channel.proc.stdin.write(data.encode())
+
+    def flush(self):
+        self.channel.proc.stdin.flush()
+
+
+class _LocalOutput:
+    def __init__(self, channel, stream):
+        self.channel = channel
+        self.stream = stream
+
+    def read(self):
+        return self.stream.read()
+
+
+class _LocalSSHClient:
+    """Runs commands through a real local shell, mimicking paramiko.SSHClient."""
+
+    def __init__(self, env=None):
+        self.env = env
+
+    def exec_command(self, command, timeout=None):
+        proc = subprocess.Popen(
+            ["sh", "-c", command],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=self.env,
+        )
+        channel = _LocalChannel(proc)
+        return _LocalStdin(channel), _LocalOutput(channel, proc.stdout), _LocalOutput(channel, proc.stderr)
+
+
+def test_run_ssh_preflight_executes_probe_script():
+    result = run_ssh_preflight(_LocalSSHClient())
+    assert result["os"]["kernel"]
+    assert result["os"]["arch"]
+    assert result["checks"]["cpu"]["cores"] > 0
+    assert result["checks"]["disk"]["free_gb"] > 0
+    if sys.platform.startswith("linux"):
+        assert result["os"]["id"]
+        assert result["checks"]["memory"]["total_mb"] > 0
+
+
+def test_run_ssh_preflight_detects_python_and_passwordless_sudo(tmp_path):
+    for name, body in {
+        "id": "echo 1000",
+        "sudo": "exit 0",
+        "python3": "echo Python 3.12.0",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text(f"#!/bin/sh\n{body}\n")
+        stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+
+    result = run_ssh_preflight(_LocalSSHClient(env))
+    assert result["passed"] is True
+    assert result["checks"]["sudo"]["mode"] == "passwordless"
+    assert result["checks"]["python3"]["version"] == "Python 3.12.0"
+
+
+def test_run_ssh_preflight_reports_probe_failure():
+    class _BrokenClient(_LocalSSHClient):
+        def exec_command(self, command, timeout=None):
+            return super().exec_command("cat >/dev/null; echo boom >&2; exit 2", timeout)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_ssh_preflight(_BrokenClient())

@@ -22,3 +22,14 @@ frontend/.next
 lab_*.txt
 lab_*.json
 *.command
+**/.env
+**/.env.*
+!**/.env.example
+**/.env.docker
+**/*.db
+**/venv.old
+control-plane/var
+control-plane/backups
+control-plane/home-tmp
+control-plane/tests
+docker/ssh

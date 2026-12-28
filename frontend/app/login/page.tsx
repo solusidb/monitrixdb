@@ -10,6 +10,7 @@ import { toast } from 'react-toastify';
 import { useTheme } from 'next-themes';
 import { ToastProvider } from '@/components/ui/ToastProvider';
 import { MonitrixLogo } from '@/components/ui/MonitrixLogo';
+import { ForcePasswordChange } from '@/components/auth/ForcePasswordChange';
 
 function LoginPageContent() {
   const router = useRouter();
@@ -21,6 +22,7 @@ function LoginPageContent() {
     username: '',
     password: '',
   });
+  const [passwordChange, setPasswordChange] = useState<{ current: string } | null>(null);
   const [googleOAuthAvailable, setGoogleOAuthAvailable] = useState(false);
   const [checkingGoogleOAuth, setCheckingGoogleOAuth] = useState(true);
 
@@ -48,8 +50,13 @@ function LoginPageContent() {
           'Content-Type': 'application/json',
         },
       })
-        .then((response) => {
+        .then(async (response) => {
           if (response.ok) {
+            const me = await response.json().catch(() => ({}));
+            if (me.must_change_password) {
+              setPasswordChange({ current: '' });
+              return;
+            }
             // Already authenticated, redirect to dashboard
             router.push('/');
             router.refresh();
@@ -198,6 +205,12 @@ function LoginPageContent() {
         localStorage.setItem('username', formData.username);
       }
 
+      if (data.must_change_password) {
+        setPasswordChange({ current: formData.password });
+        setFormData((prev) => ({ ...prev, password: '' }));
+        return;
+      }
+
       toast.success('Login successful! Redirecting...');
       
       // Redirect to dashboard
@@ -252,10 +265,12 @@ function LoginPageContent() {
               {/* Welcome Section */}
               <div className="mb-8">
                 <h1 className="text-3xl font-bold tracking-tight text-gray-900 mb-2">
-                  Welcome back
+                  {passwordChange ? 'Set a new password' : 'Welcome back'}
                 </h1>
                 <p className="text-base text-gray-600">
-                  Sign in to continue to your dashboard
+                  {passwordChange
+                    ? 'Replace the initial admin password before continuing.'
+                    : 'Sign in to continue to your dashboard'}
                 </p>
               </div>
 
@@ -270,7 +285,23 @@ function LoginPageContent() {
             </div>
           )}
 
+          {passwordChange && (
+            <ForcePasswordChange
+              initialCurrentPassword={passwordChange.current}
+              onDone={() => {
+                toast.success('Password updated! Redirecting...');
+                router.push('/');
+                router.refresh();
+              }}
+              onCancel={() => {
+                localStorage.removeItem('token');
+                setPasswordChange(null);
+              }}
+            />
+          )}
+
           {/* Login Form */}
+          {!passwordChange && (
           <form onSubmit={handleSubmit} className="space-y-6">
             {/* Username Field */}
             <div className="space-y-2">
@@ -349,10 +380,11 @@ function LoginPageContent() {
               </span>
             </button>
           </form>
+          )}
 
           {/* Google SSO Section - Only show if Google OAuth is available */}
           {/* Wait for check to complete before showing/hiding */}
-          {!checkingGoogleOAuth && googleOAuthAvailable && (
+          {!passwordChange && !checkingGoogleOAuth && googleOAuthAvailable && (
             <>
               {/* Divider */}
               <div className="my-8 flex items-center">

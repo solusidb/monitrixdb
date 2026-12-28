@@ -176,6 +176,7 @@ scripts/**
 !scripts/install-requirements-server.sh
 !scripts/install_prometheus_vault.sh
 !scripts/setup-database-server.sh
+!scripts/setup.sh
 
 # ============================================================================
 scripts/**
@@ -185,6 +186,7 @@ scripts/**
 !scripts/install-requirements-server.sh
 !scripts/install_prometheus_vault.sh
 !scripts/setup-database-server.sh
+!scripts/setup.sh
 
 # ============================================================================
 # Markdown docs — keep only root README.md in git

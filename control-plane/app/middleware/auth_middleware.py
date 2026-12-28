@@ -123,6 +123,15 @@ class AuthEnforcementMiddleware(BaseHTTPMiddleware):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+        if payload.get("must_change_password"):
+            from ..services.password_policy import PASSWORD_CHANGE_ALLOWED_PATHS
+
+            if path not in PASSWORD_CHANGE_ALLOWED_PATHS:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Password change required", "code": "password_change_required"},
+                )
+
         access_mode = payload.get("access_mode") or "full"
         menus = payload.get("menus") or []
         capabilities = payload.get("capabilities") or []

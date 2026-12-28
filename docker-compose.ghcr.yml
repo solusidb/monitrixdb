@@ -1,0 +1,15 @@
+# Override to run prebuilt MonitrixDB images from GitHub Container Registry.
+#   docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.ghcr.yml up -d
+# Requires Docker Compose 2.24+.
+
+x-control-plane: &control-plane
+  image: ghcr.io/solusidb/monitrixdb-control-plane:${MONITRIXDB_VERSION:-latest}
+  build: !reset null
+
+services:
+  api: *control-plane
+  celery-worker: *control-plane
+  celery-beat: *control-plane
+  frontend:
+    image: ghcr.io/solusidb/monitrixdb-frontend:${MONITRIXDB_VERSION:-latest}
+    build: !reset null

@@ -21,6 +21,7 @@ from ..config import BACKEND_URL, FRONTEND_URL
 from ..database import SessionLocal
 from ..services.audit_logger import AuditLogger
 from ..services.mailer import notify_login_activity
+from ..services.password_policy import is_bootstrap_password, must_change_password
 from ..services.app_users import (
     claims_for_user,
     ensure_builtin_admin,
@@ -80,6 +81,7 @@ class LoginResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+    must_change_password: bool = False
 
 
 class PasswordChangeRequest(BaseModel):
@@ -183,6 +185,7 @@ def _account_from_payload(payload: dict) -> dict:
         "user_id": payload.get("user_id"),
         "organization_id": payload.get("organization_id"),
         "is_platform_admin": bool(payload.get("is_platform_admin")),
+        "must_change_password": bool(payload.get("must_change_password")),
     }
 
 
@@ -268,6 +271,11 @@ async def login(credentials: LoginRequest, request: Request):
 
         login_username = (app_user.username if app_user else credentials.username)
         login_email = app_user.email if app_user else None
+        change_required = must_change_password(
+            login_username, credentials.password, DEFAULT_USERNAME, DEFAULT_PASSWORD
+        )
+        if change_required:
+            claims = {**claims, "must_change_password": True}
         token = _issue_token(
             username=login_username,
             email=login_email,
@@ -301,6 +309,7 @@ async def login(credentials: LoginRequest, request: Request):
             access_token=token,
             token_type="bearer",
             expires_in=JWT_EXPIRATION_HOURS * 3600,
+            must_change_password=change_required,
         )
     finally:
         if db is not None:
@@ -319,7 +328,8 @@ async def get_current_user_info(request: Request):
 @router.post("/password")
 async def change_password(body: PasswordChangeRequest, request: Request):
     """Change the local account password. Google-only accounts are unchanged."""
-    account = _account_from_payload(_bearer_payload(request))
+    payload = _bearer_payload(request)
+    account = _account_from_payload(payload)
     if account["auth_method"] == "google" and not account.get("user_id"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -330,6 +340,10 @@ async def change_password(body: PasswordChangeRequest, request: Request):
         and hmac.compare_digest(body.current_password, body.new_password)
     ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose a different password")
+    if (account.get("username") or "").lower() == DEFAULT_USERNAME.lower() and is_bootstrap_password(
+        body.new_password, DEFAULT_PASSWORD
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose a password other than the initial default")
 
     db = _db_session()
     try:
@@ -360,7 +374,16 @@ async def change_password(body: PasswordChangeRequest, request: Request):
             status="success",
             details={"username": account.get("username")},
         )
-        return {"ok": True}
+        claims = claims_for_user(app_user) if app_user is not None else {
+            k: payload[k] for k in ("access_mode", "menus", "roles") if k in payload
+        }
+        token = _issue_token(
+            username=account.get("username"),
+            email=account.get("email"),
+            auth_method=account.get("auth_method") or "password",
+            claims=claims,
+        )
+        return {"ok": True, "access_token": token, "token_type": "bearer", "expires_in": JWT_EXPIRATION_HOURS * 3600}
     finally:
         if db is not None:
             db.close()

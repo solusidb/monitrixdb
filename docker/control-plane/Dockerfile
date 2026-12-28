@@ -35,8 +35,8 @@ COPY control-plane /opt/dbOne/control-plane
 COPY config-ansible /opt/dbOne/config-ansible
 COPY docker/control-plane/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh \
-    && mkdir -p /prometheus_sd /root/.ssh \
-    && chmod 700 /root/.ssh
+    && mkdir -p /prometheus_sd /root/.ssh /opt/dbOne/ssh-keys \
+    && chmod 700 /root/.ssh /opt/dbOne/ssh-keys
 
 EXPOSE 8000
 ENTRYPOINT ["/entrypoint.sh"]

@@ -20,6 +20,7 @@ env_path = control_plane_dir / '.env'
 load_dotenv(dotenv_path=env_path, override=True)
 
 from .routers import clusters as clusters_router
+from .routers import ssh_keys as ssh_keys_router
 from .routers import cluster_import as cluster_import_router
 from .routers import patroni_management as patroni_management_router
 from .routers import tasks as tasks_router
@@ -202,6 +203,7 @@ app.include_router(organizations_router.router)
 app.include_router(audit_router.router)
 app.include_router(cluster_import_router.router)  # /clusters/import* before generic /clusters routes
 app.include_router(clusters_router.router)
+app.include_router(ssh_keys_router.router)
 app.include_router(patroni_management_router.router)
 app.include_router(tasks_router.router)
 app.include_router(backups_router.router)

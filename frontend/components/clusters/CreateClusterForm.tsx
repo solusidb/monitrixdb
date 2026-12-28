@@ -5,6 +5,8 @@ import { ChevronLeft, ChevronRight, Check, Database, Info, Loader2, CheckCircle2
 import { api } from '@/lib/api';
 import { toast } from 'react-toastify';
 import { ClusterProvisioningProgress } from './ClusterProvisioningProgress';
+import { PreflightReport, PreflightResult } from './PreflightReport';
+import { SshKeyPicker } from './SshKeyPicker';
 import { useRBAC } from '@/hooks/useRBAC';
 import { useCompanyProfile } from '@/components/company/CompanyProfileProvider';
 
@@ -1313,43 +1315,10 @@ interface FormData {
   backendServerIps: string;
 }
 
-interface PreflightCheckItem {
-  ok: boolean;
-  detail: string;
-  mode?: string;
-  version?: string | null;
-  free_gb?: number;
-  total_mb?: number;
-  cores?: number;
-}
-
-interface PreflightResult {
-  passed: boolean;
-  os: {
-    id: string;
-    version: string;
-    pretty: string;
-    kernel: string;
-    arch: string;
-  };
-  checks: {
-    ssh: PreflightCheckItem;
-    sudo: PreflightCheckItem;
-    python3: PreflightCheckItem;
-    systemd: PreflightCheckItem;
-    disk: PreflightCheckItem;
-    memory: PreflightCheckItem;
-    cpu: PreflightCheckItem;
-  };
-  warnings: string[];
-  errors: string[];
-}
-
 interface NodeStatus {
   ip: string;
   status: 'idle' | 'checking' | 'success' | 'error' | 'needs_confirmation';
   message?: string;
-  preflight?: PreflightResult;
   serviceCheck?: {
     service_exists: boolean;
     service_running: boolean;
@@ -1373,6 +1342,7 @@ export function CreateClusterForm() {
   const [replicaNodeStatus, setReplicaNodeStatus] = useState<Record<number, NodeStatus>>({});
   const [haproxyNodeStatus, setHaproxyNodeStatus] = useState<NodeStatus | null>(null);
   const [pgbouncerNodeStatus, setPgbouncerNodeStatus] = useState<NodeStatus | null>(null);
+  const [nodePreflight, setNodePreflight] = useState<Record<string, PreflightResult>>({});
   const [preflightHost, setPreflightHost] = useState('');
   const [preflightRunning, setPreflightRunning] = useState(false);
   const [preflightResult, setPreflightResult] = useState<{
@@ -1965,6 +1935,15 @@ export function CreateClusterForm() {
     }
   };
 
+  const recordNodePreflight = (host: string, result?: PreflightResult) => {
+    setNodePreflight(prev => {
+      const next = { ...prev };
+      if (result) next[host] = result;
+      else delete next[host];
+      return next;
+    });
+  };
+
   // Test SSH connection for HAProxy or PgBouncer node
   const testSshConnectionService = async (host: string, serviceType: 'haproxy' | 'pgbouncer') => {
     // Skip if SSH credentials not ready
@@ -1981,6 +1960,7 @@ export function CreateClusterForm() {
     }
 
     // Set checking status
+    recordNodePreflight(host);
     if (serviceType === 'haproxy') {
       setHaproxyNodeStatus({ ip: host, status: 'checking' });
     } else {
@@ -2019,6 +1999,7 @@ export function CreateClusterForm() {
         
         if (response.ok && data.success) {
           // SSH successful
+          recordNodePreflight(host, data.preflight);
           if (serviceType === 'haproxy') {
             setHaproxyNodeStatus({ 
               ip: host, 
@@ -2141,6 +2122,7 @@ export function CreateClusterForm() {
     }
 
     // Set checking status
+    recordNodePreflight(host);
     if (nodeType === 'primary') {
       setPrimaryNodeStatus(prev => ({ ...prev, [index]: { ip: host, status: 'checking' } }));
     } else {
@@ -2185,6 +2167,7 @@ export function CreateClusterForm() {
         
         if (response.ok && data.success) {
           // SSH successful, now check service and port
+          recordNodePreflight(host, data.preflight);
           await checkServiceAndPort(host, nodeType, index);
         } else {
           // Check if error is about hostname resolution
@@ -3388,7 +3371,7 @@ export function CreateClusterForm() {
                 </h2>
                 <p className="text-sm text-gray-600 dark:text-neutral-400">
                   Configure SSH access and deployment options for your servers.
-                  Mount your private key under <code>docker/ssh/</code> (see README) so Celery can reach the hosts.
+                  Select an existing SSH key or generate a new one below.
                 </p>
               </div>
 
@@ -3429,30 +3412,10 @@ export function CreateClusterForm() {
                 </p>
 
                 {/* SSH Key Authentication */}
-                <div>
-                  <label className="mb-2 block text-sm font-medium text-gray-700 dark:text-neutral-300">
-                    SSH Key Path (Key-based Authentication)
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={form.sshKeyPath}
-                      onChange={(e) => setForm(prev => ({ ...prev, sshKeyPath: e.target.value, sshPassword: '' }))}
-                      placeholder="/path/to/private/key or leave empty to use password"
-                      className="flex-1 rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20 dark:border-neutral-700 dark:bg-neutral-800 dark:text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const defaultPath = `/home/${form.sshUser}/.ssh/id_rsa`;
-                        setForm(prev => ({ ...prev, sshKeyPath: defaultPath, sshPassword: '' }));
-                      }}
-                      className="rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
-                    >
-                      Auto Generate
-                    </button>
-                  </div>
-                </div>
+                <SshKeyPicker
+                  value={form.sshKeyPath}
+                  onChange={(path) => setForm(prev => ({ ...prev, sshKeyPath: path, sshPassword: path ? '' : prev.sshPassword }))}
+                />
 
                 <div className="relative flex items-center">
                   <div className="flex-grow border-t border-gray-300 dark:border-neutral-600"></div>
@@ -3580,79 +3543,18 @@ export function CreateClusterForm() {
                   </button>
                 </div>
 
-                {preflightResult && (
+                {preflightResult?.preflight && (
+                  <PreflightReport result={preflightResult.preflight} host={preflightResult.host} />
+                )}
+                {preflightResult && !preflightResult.preflight && (
                   <div
-                    className={`rounded-lg border p-3 text-xs ${
+                    className={`whitespace-pre-line rounded-lg border p-3 text-xs ${
                       preflightResult.ok
                         ? 'border-green-300 bg-green-50 text-green-900 dark:border-green-800 dark:bg-green-950/30 dark:text-green-200'
                         : 'border-red-300 bg-red-50 text-red-900 dark:border-red-800 dark:bg-red-950/30 dark:text-red-200'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 font-semibold">
-                      <span>
-                        {preflightResult.ok ? '✓ Preflight passed' : '✗ Preflight failed'} — {preflightResult.host}
-                      </span>
-                      {preflightResult.preflight?.os?.pretty && (
-                        <span className="font-normal opacity-80">
-                          {preflightResult.preflight.os.pretty} ({preflightResult.preflight.os.arch})
-                        </span>
-                      )}
-                    </div>
-
-                    {preflightResult.error && (
-                      <p className="mt-1 whitespace-pre-line">{preflightResult.error}</p>
-                    )}
-
-                    {preflightResult.preflight && (
-                      <>
-                        <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                          {(
-                            [
-                              ['SSH', preflightResult.preflight.checks.ssh],
-                              ['Sudo', preflightResult.preflight.checks.sudo],
-                              ['Python 3', preflightResult.preflight.checks.python3],
-                              ['systemd', preflightResult.preflight.checks.systemd],
-                              ['CPU / RAM', {
-                                ok: preflightResult.preflight.checks.memory.ok,
-                                detail: `${preflightResult.preflight.checks.cpu.detail} · ${preflightResult.preflight.checks.memory.detail}`
-                              }],
-                              ['Disk', preflightResult.preflight.checks.disk]
-                            ] as Array<[string, PreflightCheckItem]>
-                          ).map(([label, item]) => (
-                            <div
-                              key={label}
-                              className="rounded border border-black/10 bg-white/70 px-2.5 py-1.5 dark:border-white/10 dark:bg-neutral-900/50"
-                            >
-                              <div className="flex items-center justify-between font-medium">
-                                <span>{label}</span>
-                                <span className={item.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}>
-                                  {item.ok ? 'OK' : 'WARN'}
-                                </span>
-                              </div>
-                              <div className="mt-0.5 truncate opacity-80" title={item.detail}>
-                                {item.detail}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-
-                        {preflightResult.preflight.errors.length > 0 && (
-                          <ul className="mt-2 list-disc space-y-0.5 pl-4 text-red-700 dark:text-red-300">
-                            {preflightResult.preflight.errors.map((e, i) => (
-                              <li key={i}>{e}</li>
-                            ))}
-                          </ul>
-                        )}
-
-                        {preflightResult.preflight.warnings.length > 0 && (
-                          <ul className="mt-2 list-disc space-y-0.5 pl-4 text-amber-800 dark:text-amber-300">
-                            {preflightResult.preflight.warnings.map((w, i) => (
-                              <li key={i}>{w}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </>
-                    )}
+                    {preflightResult.error || `${preflightResult.message || 'SSH connected'}. Host details could not be collected.`}
                   </div>
                 )}
               </div>
@@ -4937,6 +4839,9 @@ export function CreateClusterForm() {
                               {nodeStatus.message}
                             </p>
                           )}
+                          {nodeStatus && nodeStatus.ip === node && nodeStatus.status !== 'checking' && nodePreflight[node] && (
+                            <PreflightReport result={nodePreflight[node]} />
+                          )}
                         </div>
                       );
                     })}
@@ -5146,6 +5051,9 @@ export function CreateClusterForm() {
                             <p className={`text-xs ${nodeStatus.status === 'success' ? 'text-green-600 dark:text-green-400' : nodeStatus.status === 'error' ? 'text-red-600 dark:text-red-400' : 'text-blue-600 dark:text-blue-400'}`}>
                               {nodeStatus.message}
                             </p>
+                          )}
+                          {nodeStatus && nodeStatus.ip === node && nodeStatus.status !== 'checking' && nodePreflight[node] && (
+                            <PreflightReport result={nodePreflight[node]} />
                           )}
                         </div>
                       );
@@ -5427,6 +5335,9 @@ export function CreateClusterForm() {
                               {haproxyNodeStatus.message}
                             </p>
                           )}
+                          {haproxyNodeStatus?.status === 'success' && nodePreflight[haproxyNodeStatus.ip] && (
+                            <PreflightReport result={nodePreflight[haproxyNodeStatus.ip]} />
+                          )}
                           <p className="text-xs text-gray-500 dark:text-neutral-400">
                             Leave empty to auto-install on primary node, or specify IP/hostname for dedicated HAProxy node
                           </p>
@@ -5511,6 +5422,9 @@ export function CreateClusterForm() {
                             }`}>
                               {pgbouncerNodeStatus.message}
                             </p>
+                          )}
+                          {pgbouncerNodeStatus?.status === 'success' && nodePreflight[pgbouncerNodeStatus.ip] && (
+                            <PreflightReport result={nodePreflight[pgbouncerNodeStatus.ip]} />
                           )}
                           <p className="text-xs text-gray-500 dark:text-neutral-400">
                             Leave empty to auto-install on primary node, or specify IP/hostname for dedicated PgBouncer node

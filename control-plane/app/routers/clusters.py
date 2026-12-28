@@ -6870,11 +6870,16 @@ def test_ssh_connection(request: SSHTestRequest) -> Dict[str, Any]:
             if request.run_preflight:
                 from ..services.ssh_preflight import run_ssh_preflight
 
-                preflight = run_ssh_preflight(
-                    ssh,
-                    sudo_password=request.ssh_sudo_password,
-                    timeout=12,
-                )
+                try:
+                    preflight = run_ssh_preflight(
+                        ssh,
+                        sudo_password=request.ssh_sudo_password,
+                        timeout=12,
+                    )
+                except Exception as probe_exc:
+                    # A broken probe must not block an otherwise working SSH login.
+                    logger.warning("SSH preflight probe failed for %s: %s", request.host, probe_exc)
+                    preflight = None
             else:
                 stdin, stdout, stderr = ssh.exec_command('echo "SSH connection test successful"', timeout=5)
                 exit_status = stdout.channel.recv_exit_status()

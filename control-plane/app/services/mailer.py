@@ -27,7 +27,7 @@ def login_notify_enabled() -> bool:
     flag = _env("LOGIN_NOTIFY_ENABLED", "true").lower()
     if flag in ("0", "false", "no", "off"):
         return False
-    return smtp_configured() and bool(_env("LOGIN_NOTIFY_TO", "info@monitrixdb.com"))
+    return smtp_configured() and bool(_env("LOGIN_NOTIFY_TO"))
 
 
 def send_email(
@@ -45,7 +45,7 @@ def send_email(
     port = int(_env("SMTP_PORT", "587") or "587")
     user = _env("SMTP_USER")
     password = _env("SMTP_PASSWORD")
-    mail_from = _env("SMTP_FROM") or user or "noreply@monitrixdb.com"
+    mail_from = _env("SMTP_FROM") or user or "noreply@localhost"
     use_tls = _env("SMTP_TLS", "true").lower() not in ("0", "false", "no", "off")
     use_ssl = _env("SMTP_SSL", "false").lower() in ("1", "true", "yes", "on")
 
@@ -103,7 +103,7 @@ def notify_login_activity(
     if not login_notify_enabled():
         return
 
-    to = _env("LOGIN_NOTIFY_TO", "info@monitrixdb.com")
+    to = _env("LOGIN_NOTIFY_TO")
     status = "SUCCESS" if success else "FAILED"
     subject = f"[{app_name}] Login {status}: {username or email or 'unknown'}"
     lines = [
